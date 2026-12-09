@@ -1,0 +1,8 @@
+# The project's vocabulary: a one-term glossary for the rc.1 adopter check.
+terms:
+  - term: "adopter check"
+    definition: >-
+      This throwaway repository's purpose: checking that mintswarm's shipped CI workflows run in a
+      fresh adopter repository.
+    kind: "project"
+    refs: ["README.md"]

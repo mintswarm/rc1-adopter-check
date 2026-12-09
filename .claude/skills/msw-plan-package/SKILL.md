@@ -1,0 +1,27 @@
+---
+name: msw-plan-package
+description: "Send a mintswarm plan to the maintainer: publish the plan and its assessment, run the plan decision, post the shadow record, TL;DR and approval package, and assign the owner. Use when a plan is not judged-approved, or with --widened for a widened footprint."
+allowed-tools: Bash(bash .claude/skills/msw-plan-package/plan-package.sh *)
+---
+
+# msw-plan-package
+
+Run:
+
+```
+bash .claude/skills/msw-plan-package/plan-package.sh ISSUE SLUG ASSESSMENT NOTE_FILE [--widened]
+```
+
+ASSESSMENT is the assess stage's saved document or transcript. NOTE_FILE holds the package's own lines (approach and footprint in brief, size, glossary changes, and the open questions, rendered from the plan's frontmatter with `runner-at-base.sh frontmatter render <plan path> --key questions`), as `.mintswarm/dogfood/plan-approval/README.md` ("The approval package") lists them, but not the related list: the script appends the plan's related list, rendered by `tool frontmatter render --key related`, after the list items, so NOTE_FILE leaves it out. The script publishes the plan artefact, the plan's assessment artefact and, again, the analysis (from `inputs/artefacts/analysis.result.json`; identical bytes reuse its round) from their result records through the publish helper (`.mintswarm/dogfood/github/publish.sh`), all before any comment is posted, runs `tool plan-decision` once into `outputs/decision.json`, publishes it as the plan's `decision` artefact with its kind given, posts the shadow record and the TL;DR comment as the bee, records the plan verdict band, posts the package with the plan's sha256 from the plan's binding line on its second line, the binding list (the plan's, the analysis's and the decision's binding lines, without their URLs) directly below that digest line, and the floor's hits and the confidence, assigns the issue's owner, writes the pipeline state and sets `awaiting approval` (Session procedure, steps 9 and 16).
+
+A job without `inputs/artefacts/analysis.result.json` fails before the script publishes or posts anything.
+
+**Facts:** last, it records the package as the plan's `decision_requested` (`tool fact request --kind plan_approval --stage plan`, the package's URL and GitHub's `created_at`). Every fact call runs; when one fails, the script prints `fact not recorded: …` and, after its last tracker write, refuses `fact-not-recorded`: the tracker writes stand, and only the fact is missing.
+
+`--widened` publishes the edited plan as the next plan round and refreshes the held copy the landing stage reads. A widened footprint always needs a new approval.
+
+**Refusals:** `document-invalid`, `no-job-dir`, `fact-not-recorded`. Every refusal prints a `refused: <code>` line to stderr and exits 1; match the code, never the wording. Exit 2 is any other failure, named on stderr.
+
+Run it from the root of the checkout or worktree the session runs in: the skill uses that copy of its script, and the script resolves its helpers and the dogfood scripts from its own location. A failed or interrupted run is resumed by invoking the skill again.
+
+This skill's directory owns `plan-record.sh` (the decision and its records, shared with msw-judged-plan) and `package.py` (band, TL;DR and floor-hit text).

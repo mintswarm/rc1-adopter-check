@@ -1,0 +1,746 @@
+# GitHub identity for the dogfooding session
+
+While mintswarm is dogfooded, the session acting as the runner pushes, opens PRs and writes issues and artifacts as the `mintswarm-dev-bee` GitHub App (id 5874301), whose bot user is `mintswarm-dev-bee[bot]` (user id 359856778). These scripts are how it does that without using the maintainer's SSH key or `gh` login, without ever writing a token to disk, and without writing the App's key to disk unencrypted unless the file key store is chosen explicitly.
+
+The App's private key lives in a key store: the macOS login Keychain, Secret Service, `pass`, `systemd-creds` or a plain file (see [Key store](#key-store)). Every store keeps it under the service the config names as `keychain_service`, with the App's client id as account: `<slug>-private-key` for a bee or keeper App that `store-credentials.sh create` made (the envoy's App has no key), and for ours the service they were created with, which a rename does not change. In the commands below, `<service>` stands for it: `"$(jq -r .keychain_service ~/.config/mintswarm/bee-app.json)"` for the bee, and the same on `keeper-app.json` for the keeper. The public identifiers and the name of the key store in use (`key_store`) live in `~/.config/mintswarm/bee-app.json`. Installation tokens (`ghs_…`, one hour) are minted on demand and only ever held in shell variables and the environment of the process that needs them.
+
+A second App, `mintswarm-dev-keeper` (id 5934949), is the landing identity and the control plane's App, and receives the webhook: it has its own key, under its own service, and its own config, `~/.config/mintswarm/keeper-app.json` (see [Keeper](#keeper)). The session posts every comment that is evidence as the keeper, with `mintswarm-server comment` (`crates/server/README.md`): approval records, steers (the approval steer included), in-flight decisions, Q&A records and the answers to commands. Only the keeper's or a person's such comments count; the bee's never do. `keeper-gh.sh` is left with one use, step 14's +1 reaction on a command comment, until #570.
+
+This README is the only document that names our Apps. The scripts name roles, never an App: each reads its role's App from that role's config file (see [Roles](#roles)).
+
+## Roles
+
+Each of mintswarm's GitHub Apps plays one role, and a self-hosted setup chooses its own App names (slugs). No script holds a slug, a bot login or an e-mail: they are read from the role's config file when a script first needs them, never when it is loaded, so a run with only `MSW_TOKEN` set needs no config.
+
+| Role | What it does | Config file | Override | Our App |
+| --- | --- | --- | --- | --- |
+| bee | the runner: pushes `mintswarm/*`, `mintswarm-glossary/*` and `mintswarm-memory-change/<12 hex>` branches, opens PRs, writes issues, the comments and artifacts that are not evidence (approval packages, pipeline state, TL;DRs, shadow records), mints with `mintswarm-server token` (the session's minter), and with `mint-token.sh` inside `bot-gh.sh` and `push.sh` | `~/.config/mintswarm/bee-app.json` | `MSW_APP_CONFIG` | `mintswarm-dev-bee`, id 5874301 |
+| keeper | the control plane: lands PRs (`land.py`), receives the webhook, and posts the approval records, steers and command answers (`mintswarm-server comment`; the +1 reaction with `keeper-gh.sh` until #570), and assigns and releases the owner for the needs_input and external-steps waits (`mintswarm-server assign\|release`) | `~/.config/mintswarm/keeper-app.json` | `MSW_KEEPER_CONFIG`, never derived from `MSW_APP_CONFIG` | `mintswarm-dev-keeper`, id 5934949 |
+| envoy | the user-facing sign-in App, acting on a user's behalf; the face name, without a suffix; installed with `administration` write, so that an admin signed in through it creates the memory store's rulesets (`mintswarm-server project setup memories`) | `~/.config/mintswarm/envoy-app.json`, key-less | `MSW_ENVOY_CONFIG`, never derived from `MSW_APP_CONFIG` or `MSW_KEEPER_CONFIG` | `mintswarm-dev-envoy`, private, its id in `envoy-app.json` |
+
+A role's config holds no secret:
+
+| Field | Meaning |
+| --- | --- |
+| `app_id` | the App's numeric id |
+| `slug` | the App's slug, as GitHub names it; letters, digits and `-` only, or every script refuses the config |
+| `client_id` | the JWT's issuer and the key's account in every key store; for the envoy, the device flow's client id |
+| `keychain_service` | the key's service in every key store; `create` sets it to `<slug>-private-key` |
+| `key_store`, `key_fingerprint`, `key_confirm` | where the key is, its fingerprint, and `none` (see [Key store](#key-store)) |
+| `bot_user_id` | the App's bot user id, recorded by `store-credentials.sh` (`create`, or `bot-id` for an existing config) |
+
+The envoy's config holds only `app_id`, `slug` and `client_id`: the device flow signs nothing, so the envoy has no key, and `crates/github`'s `EnvoyConfig` reads it.
+
+From those, `common.sh` derives the bot login, `<slug>[bot]` (`msw_bot_login [CONFIG]`), and the noreply e-mail, `<bot_user_id>+<slug>[bot]@users.noreply.github.com` (`msw_bot_email [CONFIG]`), with `CONFIG` the bee's by default; `push.sh`, `tool push` and `bot-identity.sh` refuse, writing nothing, when the bee's config has no usable slug or `bot_user_id`. The Python tools derive the same login from the bee's config, and the keeper's from the keeper's config where they count its records and steers, and `crates/github`'s `AppConfig` gives `bot_login()` and `noreply_email()`.
+
+- **Creating a role's App:** `store-credentials.sh create ROLE MANIFEST`, with `ROLE` `bee`, `keeper` or `envoy`. The role picks the config file; the key's service and label are derived from the manifest's name, which GitHub must return as the slug. For the bee and the keeper, `create` stores the key first, then reads the bot user id from `https://api.github.com/users/<slug>%5Bbot%5D`, a public endpoint, with no credential, then writes the config with it. When that read fails, the config is written without `bot_user_id`: `create` warns, prints `MSW_APP_CONFIG=<config> store-credentials.sh bot-id` as the next step and still exits 0. For the envoy, no key store is needed or touched: the private key GitHub returns is discarded and never stored, and no bot user id is read. The key stays registered on the App, but nobody holds it, and GitHub keeps at least one key per App, so there is no deletion step. `create envoy` writes the three-key config (`app_id`, `slug`, `client_id`), then prints the steps that follow: enable Device Flow in the App's settings, the envoy's only way to sign in, and install the App. When that config cannot be written, it names the `store-credentials.sh envoy` command that writes it for the App it made.
+  - **Another project's Apps:** `store-credentials.sh create ROLE --manifests DIR` reads `DIR/ROLE.json` (`bee.json`, `keeper.json`, `envoy.json`) from a directory the adopting project chooses, with its own App names. The manifest's `url` must be `https://github.com/OWNER/NAME`, and the organisation is `OWNER`, matched against GitHub's answer ignoring case. The role's config goes under `~/.config/mintswarm/OWNER/NAME/`, as the url spells it, whatever `MSW_APP_CONFIG`, `MSW_KEEPER_CONFIG` or `MSW_ENVOY_CONFIG` say, so mintswarm's own configs are untouched. The other tools reach those configs through the overrides, as `create`'s last `use:` line says: the shell scripts here take `MSW_REPO=OWNER/NAME` and `MSW_APP_CONFIG`, `MSW_KEEPER_CONFIG` or `MSW_ENVOY_CONFIG`; `mintswarm-server` and the runner tools take the config variable and the repository as `--repo OWNER/NAME`, since they do not read `MSW_REPO`. mintswarm's own manifests, named after their Apps in `manifests/`, are passed by path with `create ROLE MANIFEST`.
+- **Writing the envoy's config** for its existing App: `store-credentials.sh envoy SLUG [--app-id ID] [--client-id ID]`, to the file `MSW_ENVOY_CONFIG` names (default `~/.config/mintswarm/envoy-app.json`). It reads GitHub's public record of the App, `https://api.github.com/apps/<slug>`, with no credential, and takes `app_id` and `client_id` from it, refusing a given `--app-id` or `--client-id` that differs. A private App's record answers 404, as `mintswarm-dev-envoy`'s does, so it then needs both `--app-id` and `--client-id`, copied from the App's settings page (organisation settings, Developer settings, GitHub Apps, the App's General page), and without them it exits 1 naming the missing ones. It refuses a malformed slug, id or client id before any request, and an existing config, a path with a `..` component and the bee's or the keeper's config before it writes; nothing is written on a refusal. It touches no key store. It is also the envoy's recovery after an unfinished `create envoy`, whose App exists but whose config was not written.
+- **Recording the bot user id** in an existing config: `store-credentials.sh bot-id`, for the config `MSW_APP_CONFIG` names (for the keeper, `MSW_APP_CONFIG=~/.config/mintswarm/keeper-app.json store-credentials.sh bot-id`). It keeps GitHub's answer only when its type is `Bot` and its login `<slug>[bot]`, and changes no other field.
+- **Renaming an App** is a slug edit: rename it in GitHub's settings, which keeps its id, key, installations and bot user id, then set the new `slug` in its role's config. For the bee, run `bot-identity.sh install` again so that new commits carry the new login and e-mail; `tool push` and `push.sh` then refuse commits authored under the old login. For the keeper, change its entry in `tracker.actions.merge.apps` in `.mintswarm/config.yaml` too: `land.py` acts only as a keeper whose slug is listed there. The key's service keeps its old name, which is only a label.
+
+## Scripts
+
+| Script | What it does | Secrets it touches |
+| --- | --- | --- |
+| `common.sh` | Sourced by the others. Holds the repository (`MSW_REPO`, `owner/name`: the project setup's repository, read by `../project-setup.py repository`, unless `MSW_REPO` is set; a malformed value, or an unset `MSW_REPO` with a setup that cannot be read, is refused) and the config paths; `msw_app_profile ROLE`, the per-role table of config files; `msw_bot_login` and `msw_bot_email`, which derive the bot's login and e-mail from a role's config (see [Roles](#roles)); `msw_token`; `msw_recorded_key_store`; and `msw_git_net`, which runs git with only the repository's config and an inline credential helper fed from `$MSW_TOKEN` that answers only for `https://github.com`. | the token, from the environment |
+| `key-store.sh backend\|put\|get\|delete` | Keeps a value in a key store, with the value on stdin and stdout only (see [Key store](#key-store)). `backend` prints the store `put` would use; `put --confirm` makes every later read of a Keychain item ask for confirmation, a capability no App uses (see [Per-use confirmation](#per-use-confirmation)). `get` refuses to write to a terminal; never run `get` for the App's key in the session, not even into `cat` or a pager: it prints the private key into the transcript. | the key, on stdin or stdout, to and from the store |
+| `mint-token.sh` | `jwt` prints an App JWT; `token [PERMS_JSON]` prints an installation token for `$MSW_REPO`, optionally with narrower permissions. Reads the key only from the key store recorded in `bee-app.json`. Used by the other scripts; the session's minter is `mintswarm-server token` (switched, #1092), run through `runner-at-base.sh --server --head origin/<work branch>` as in the Session procedure. Never run either minter bare. | the key (key store to `openssl` on a pipe), the JWT (to `curl` on stdin), the token (stdout) |
+| `push.sh BRANCH [--force-with-lease=SHA]` | Pushes a `mintswarm/*` branch to `https://github.com/$MSW_REPO.git` as the bot, after checking every commit in `origin/<work branch>..BRANCH` is the bot's; the work branch is read from `.mintswarm/dogfood/project-setup.yaml`, and the work branch itself is refused. | the token, unless `MSW_TOKEN` is set: minted with `contents: write`, plus `workflows: write` when `.github/workflows/` changes from the merge base with `origin/<work branch>` to `BRANCH` or, with a lease, from the lease commit to `BRANCH` (a rebase onto a work branch that gained a workflow change); with a lease, the lease commit must be present locally. A branch that differs from the work branch under `.github/workflows/` asks for it on every push, for as long as it differs |
+| `bot-gh.sh ARGS…` | Runs `gh` with a fresh installation token as `GH_TOKEN`, `GH_REPO=$MSW_REPO` and the maintainer's tokens removed from the environment; does not run `gh` at all if minting fails. | the token, as `GH_TOKEN` |
+| `keeper-gh.sh ARGS…` | Runs `bot-gh.sh` as the keeper: unsets any inherited `MSW_TOKEN`, refuses a keeper config that is missing, has no usable slug, is the bee's file or names the bee's slug, mints a keeper token from `keeper-app.json` with `issues` and `pull_requests` write and `metadata` read on every call, and passes it to `bot-gh.sh` as `MSW_TOKEN` in its environment only; does not run `gh` if minting fails. Its one caller is step 14's +1 reaction on a command comment, until #570; every keeper comment goes through `mintswarm-server comment`. | the keeper's token, as `MSW_TOKEN` in `bot-gh.sh`'s environment only |
+| `land.py PR --sha SHA --base REF --issue N` or `land.py PR --sha SHA --base REF --glossary` | One of the tools that act as the keeper, with `mintswarm-server comment`, `mintswarm-server assign\|release` for the needs_input and external-steps waits and, for step 14's reaction, `keeper-gh.sh`. It reads `tracker.actions.merge.apps` from `REF:.mintswarm/config.yaml` in the repository it runs in, and refuses a keeper config that is the bee's file, whose slug is the bee's or not in that list, or that names no key service. It mints one keeper token from `keeper-app.json`, checks the PR with it (open, not a draft, a `mintswarm/*` head in the repository (`MSW_REPO`, else the project setup's, compared ignoring ASCII case) at `SHA`, into the work branch read from `.mintswarm/dogfood/project-setup.yaml`; a `gates-matrix` run by `github-actions` whose check suite is on the commit and holds at least one gate run, since the gates workflow creates the gate runs only once `gates-matrix` has completed; every check suite with check runs and every check run completed with conclusion `success`, or `skipped` outside the gates workflow's suite (the suite of `gates-matrix`), as GitHub counts a skipped check as passing; every status `success`; a skipped gate or gates suite, `neutral` or any other conclusion refuses; no unresolved review thread; mergeable with no conflict; no `hold` label; an approval steer naming `SHA` that no steer withdraws: no steer, any comment, inline review comment or review by a person or a keeper one (by the login the keeper's config gives) carrying the steer marker, created or submitted after it, and no comment or inline review comment edited after it), reads the PR, its check runs, check suites and statuses, its review threads and its steers again right before the merge, refusing if anything checked changed, and squash-merges at `SHA`, printing the merge commit and `merged_by`. Any failed check refuses, merging nothing, exit 1. `--dry-run` only checks. `--glossary` lands a glossary PR (step 18), on which the gates workflow runs no gate, only its `no gates: glossary PR` entry, and the `glossary` workflow (`.github/workflows/glossary.yml`) checks it instead, with no approval steer. On top of the same check-run rules it requires a completed, successful `glossary` run by `github-actions`, and in place of the approval steer it checks that the PR comes from a `mintswarm-glossary/*` branch, which only the bee can write (the `mintswarm-glossary-branches` ruleset), instead of a `mintswarm/*` one, was opened by the bee, changes only `.mintswarm/glossary.yaml` or files under `.mintswarm/glossary/` (a rename's old name included), opens its body with `<!-- mintswarm: glossary -->` and cites exactly one `Source:` comment of this repository, written before the PR either by a person whose permission on the repository, read from `collaborators/<login>/permission` with the keeper's token, is admin or maintain (never the comment's `author_association`; a failed read, a 404 included, refuses), or by the keeper as a `plan approved` or `design approved` record with its `- Plan sha256:` or `- Design sha256:` line (step 14), for which no permission is read, and that no steer at all is on the PR; the `mintswarm:glossary` label is decoration and is not checked. Without `--glossary`, a `mintswarm-glossary/*` head is refused, `--issue` is required, and a `mintswarm/*` head that does not start with `mintswarm/<N>-` is refused before any other check. After the merge it records `pr_merged` for issue N and, when the PR body has a line `Closes #N`, the issue's root (`--outcome merged --landed-by PR --require-kind implementation`), through the seam (`.mintswarm/dogfood/README.md`, "Running a ported tool") with the keeper's token, which also reads the issue (`issues` read); every call runs, and a fact not recorded exits 3, the PR merged. `--dry-run` and `--glossary` record nothing. Needs no GUI session. | the keeper's token, as `MSW_TOKEN` in `bot-gh.sh`'s environment only |
+| `request-review.py PR --branch B\|--files F… [--base B]` | Requests review through `bot-gh.sh` from a minimal covering set of the user code owners of the PR's changed paths, read from CODEOWNERS at `--base` (default `origin/<work branch>`): one owner for each approval group, as `assign-approvers.py owners` chooses them. Team code owners are left to GitHub, which requests them when the PR opens. Exits 2 when a path has no code owner or no user is left to request. `--dry-run` only prints them. | none directly |
+| `assign-approvers.py assign\|release NUMBER REASON`, `assign-approvers.py owners` | Assigns an issue or PR while a human is waited on, and `release` removes only the assignments the bot made, judged from the item's events. REASON is `plan`, `needs_input`, `pr` or `external_steps`. The session uses it for the plan and PR waits only; the needs_input and external-steps waits go through `mintswarm-server assign\|release` (steps 7 and 8). `pr` takes `--paths P…` or `--branch B` and assigns the same minimal covering set of user code owners that `request-review.py` requests, from the first of `.github/CODEOWNERS`, `CODEOWNERS` and `docs/CODEOWNERS` at `--base` (default `origin/<work branch>`), never the worktree's or the branch's copy; the last matching rule decides each path, and team and e-mail owners are noted, not assigned. `plan`, `needs_input` and `external_steps` assign the item's owner: the issue's author, or, when a bot filed it, the author of the nearest sub-issue ancestor a person filed. `owners --base B --paths P…\|--branch B` prints the covering set and calls no GitHub API. Never assigns a `[bot]` login and posts only logins not already assigned. Exits 2 when a path has no code owner, no user code owner is left, CODEOWNERS uses syntax it does not support, or no person-filed ancestor is found. `--dry-run` only prints the logins. | none directly |
+| `msw-state.py set\|get` | `set ISSUE VALUE` sets the issue's `msw-state` value (see [msw-state](#msw-state)) as `tracker.state` in `.mintswarm/config.yaml` at `--base` (default `origin/<work branch>`) chooses: the organisation issue field `msw-state`, found by name with its id resolved, not recorded (see [Field ids](#field-ids)), or exactly one `msw-state:<value>` label, swapped in one `PUT` of the issue's labels. It writes only when the value differs and checks GitHub's answer. Then, unless the value has no status or `tracker.state.status` is `off`, it sets the issue status the value maps to through GraphQL `setIssueStatus`, whenever the status differs, even if the value was already current. `get ISSUE` prints the value and the status. `set --dry-run` changes nothing. The session now writes the value with `tool field state set` (Session procedure, step 12) and keeps `get` here; `set` stays as the switch-back. | none directly |
+| `msw-state.py short-title read\|set\|get\|name` | The item's short name (see [Short titles](#short-titles)): `read ANALYSIS` prints the `short_title` of the analysis's frontmatter, read through `mintswarm-runner tool frontmatter show`, exit 1 when the frontmatter is refused or holds none; `set ISSUE --analysis PATH` writes that name to the `msw-short-title` field, or one `msw-short-title:<name>` label, as `tracker.short_title` at `--base` chooses, only when the issue holds none; `get ISSUE` prints the display name; `name --title TITLE [--value VALUE]` prints it offline. `set --dry-run` changes nothing. The session now writes the name with `tool field short-title set` (Session procedure, step 12) and keeps `read` and `get` here; `set` stays as the switch-back. | none directly |
+| `msw-state.py verdict set\|get`, `msw-state.py fields resolve` | `verdict set NUMBER plan\|decomp\|pr BAND` records an approval stage's band (see [Verdicts](#verdicts)): `plan` and `decomp` as `tracker.plan_verdict` and `tracker.decomp_verdict` at `--base` choose, the `msw-plan` or `msw-decomp` issue field or one `msw-plan:<band>` or `msw-decomp:<band>` label; `pr` exactly one `msw-verdict:<band>` label on the PR. It writes only when the band differs and never touches the issue status. `verdict get NUMBER KIND` prints the band. `fields resolve [ISSUE…]` learns the ids of the configured fields into the per-account cache (see [Field ids](#field-ids)). | none directly |
+| `watch-plan-approvals.py ISSUE…\|--commands CONTEXT` | Reports plan approvals and other commands given on the tracker (`.mintswarm/dogfood/plan-approval/README.md`, "Approval from the tracker"): each unanswered `/approve-plan` comment and each hand-set `plan approved` msw-state on the issues given, one line each, `approve`, `refuse`, `hand-set` or `set-back`, with the reason for a refusal; a `react` line before each command it acts on; and a `help` line for each unanswered `/help` and a `hint` line, with a suggested command, for any other unanswered command. `--commands plan\|decomposition\|design\|none` prints the Commands section the packages and the replies end with, and makes no GitHub call. The one trusted approver of an issue is its owner, as `assign-approvers.py` finds it for `plan`, when GitHub reports write, maintain or admin access for them; the state settings are `tracker.state` from `.mintswarm/config.yaml` at `--base` (default `origin/<work branch>`). It only reads; the session acts on its lines (Session procedure, step 14). | none directly |
+| `ancestor-decisions.py fetch\|assemble` | `fetch --issue N` reads (REST with GET only, plus one read-only GraphQL `query` per ancestor for its body's `lastEditedAt`) the sub-issue parent chain of an issue, each ancestor, its comments and the repository permission of each person who filed one, and saves the responses under `.mintswarm/job/ancestors/responses`. `assemble --responses DIR --issue N --base B` writes `.mintswarm/job/inputs/ancestors.md`: per ancestor, nearest first, the comments of `tracker.ingest.trusted.authors` and of the ancestor's trusted owner, the keeper's comments with the steer marker (and the bee's created before 2026-12-01, when the keeper took them over) and the owner's `Decision` body sections, each with its author, time, edit time and URL, quoted. The stages that judge acceptance criteria read it (step 17); no decision is copied into a child. The session runs `mintswarm-runner tool ancestor-decisions` for both halves; the script stays for `watch-plan-approvals.py` and its self-test. | none directly |
+| `bot-identity.sh install\|status\|uninstall` | Makes every commit on a `mintswarm/*` branch authored and committed by the bee, with the login and e-mail derived from its config, through a conditional include in the repository's shared git config. | none |
+| `store-credentials.sh create\|bot-id\|rotate\|envoy` | `create ROLE MANIFEST` runs the whole manifest flow for the role's App: it writes a page that posts the manifest to GitHub, catches the redirect on `127.0.0.1` with `manifest-listener.py`, converts the code, stores the key in that App's own key-store item, reads the App's bot user id, then writes the identifiers to the role's config, without `bot_user_id` and with a warning and the `bot-id` command to run next when that read fails. `create envoy` runs the same flow with no key store: it discards the key, writes the envoy's key-less config and prints the Device Flow and installation steps. `create ROLE --manifests DIR` takes `DIR/ROLE.json` from an adopting project and writes under `~/.config/mintswarm/OWNER/NAME/`, from the manifest's url (see [Roles](#roles)). `bot-id` records the bot user id in the config `MSW_APP_CONFIG` names. `rotate PEM_PATH [--keep]` stores a new key for the App whose config `MSW_APP_CONFIG` names, under the config's `keychain_service`. `envoy SLUG [--app-id ID] [--client-id ID]` writes the envoy's key-less config from GitHub's public record of the App, or from the arguments for a private App (see [Roles](#roles)). | the code, from the listener to `curl` on stdin; the key, from GitHub or the downloaded PEM to `key-store.sh` on stdin; for `create envoy`, the key is received from GitHub and discarded, never stored |
+| `manifests/*.json` | One manifest per App. `mintswarm-dev-bee.json`: `contents`, `pull_requests`, `issues` and `workflows` write; `checks`, `statuses` and `metadata` read. `workflows` is there because agents author the CI files and GitHub refuses a whole push from an App that adds, edits or deletes a file under `.github/workflows/` without it; once it is accepted (Setup, step 2), `bot-gh.sh`'s unnarrowed tokens carry `workflows: write` too. `mintswarm-dev-keeper.json`: no `workflows` (it never pushes); `contents`, `pull_requests`, `issues`, `issue_types` and `issue_fields` write; `checks` write, for the keeper's `mintswarm/*` check runs such as `mintswarm/cla`; `actions` write, to approve a fork pull request's pending workflow runs; `statuses` and `metadata` read; organisation `members` read ([Keeper](#keeper)); with the webhook receiver's events. `mintswarm-dev-envoy.json`: `administration` write, so that an admin signed in through it creates the memory store's rulesets, and `metadata` read. All three private, with no `hook_attributes` (the keeper's webhook URL and secret are set by hand in its settings; the bee and the envoy have no events and no webhook), redirecting to `http://127.0.0.1:8765/`. Another project keeps its own manifests, named `ROLE.json`, in a directory given to `create --manifests`. | none |
+| `manifest-listener.py PORT TIMEOUT_SECS PAGE` | Run by `create`. Listens on `127.0.0.1:PORT` only, accepts the first redirect whose `state` (given on stdin) matches, rejects every other request, prints the code on stdout and exits; gives up after the timeout, an absolute bound that no slow client can stretch (each connection gets at most 10 seconds). Logs no request. | the code, on stdout to `create` |
+| `selftest.sh` | Offline test of all of the above against stubs of `security`, `secret-tool`, `pass`, `systemd-creds`, `uname`, `curl` and `gh` in a temporary sandbox; the file backend is tested for real inside the sandbox. Reaches no real key store and not GitHub. | throwaway keys and dummy tokens only |
+| `linux-check.sh` | Runs `selftest.sh` and the real Linux backends in a throwaway Debian container (see [Linux check](#linux-check)). `linux/` holds its image and in-container script. | throwaway keys generated in the container only |
+
+The scripts need bash (3.2 is enough), `jq`, `openssl`, `curl`, `git`, `gh` and, for `request-review.py`, `assign-approvers.py`, `msw-state.py` and the re-classification stand-in it loads, `watch-plan-approvals.py`, `ancestor-decisions.py` and `land.py`, `python3`, with `yq` for `msw-state.py`, its re-classification stand-in, `watch-plan-approvals.py` and `ancestor-decisions.py`. `selftest.sh` also needs `shellcheck`, which it runs at severity `warning`: info and style notes differ between shellcheck versions (0.10 on Debian, 0.11 on Homebrew), so they do not fail it. Each key store needs its own tool:
+
+| Key store | Needs |
+| --- | --- |
+| `keychain` | macOS `security` |
+| `secret-service` | `secret-tool` (Debian and Ubuntu: `libsecret-tools`), a D-Bus session bus and a Secret Service provider such as GNOME Keyring or KeePassXC |
+| `pass` | `pass` and `gnupg`, with an initialised store |
+| `systemd-creds` | `systemd-creds`; systemd 256 or later for a non-root user |
+| `file` | nothing beyond coreutils and `find` |
+
+`linux-check.sh` needs Docker.
+
+## Key store
+
+`key-store.sh` keeps the key in one of five backends. Each takes the value on stdin and gives it back on stdout, so the key is never in argv or a temporary file.
+
+| `MSW_KEY_STORE` | Where the key is kept | Chosen |
+| --- | --- | --- |
+| `keychain` | the login Keychain: a generic password with service `<service>`, the client id as account and the label `<slug> GitHub App private key`, base64-encoded (the keeper's: its own service and label) | automatically on macOS |
+| `secret-service` | the default Secret Service collection: an item with attributes `service` and `account` | automatically when `secret-tool` is on `PATH` and there is a session bus (`DBUS_SESSION_BUS_ADDRESS`, or a socket at `$XDG_RUNTIME_DIR/bus`) |
+| `pass` | the entry `mintswarm/<service>/<client id>` in the password store | automatically when `pass` is on `PATH` and `${PASSWORD_STORE_DIR:-~/.password-store}/.gpg-id` exists |
+| `systemd-creds` | `~/.config/mintswarm/credstore/<service>@<client id>.cred`, encrypted with the host key (and the TPM2 when there is one; `--user` for a non-root user); read from `$CREDENTIALS_DIRECTORY/<service>@<client id>` first | only when set explicitly, or when `$CREDENTIALS_DIRECTORY` already holds the credential |
+| `file` | `~/.config/mintswarm/keys/<service>@<client id>`, **unencrypted**, mode 0600 in a 0700 directory | only when set explicitly |
+
+**Which store is used.** `create` and `rotate` choose the store and record it as `key_store` in `bee-app.json`; after that, `mint-token.sh` reads the key only from the recorded store and ignores `MSW_KEY_STORE`, so it never reads from a different store than the one written to. The choice is `MSW_KEY_STORE` when set, and fails if that store is not available here. Otherwise it is the first available in the order of the table above, without `systemd-creds` unless `$CREDENTIALS_DIRECTORY` holds the credential, and never `file`. When nothing is available the command fails and lists the values of `MSW_KEY_STORE`; it never falls back to the file. A `bee-app.json` without `key_store`, as written before key stores existed, means `keychain` on macOS and is an error elsewhere.
+
+- `key-store.sh backend` prints the store that would be chosen here; `jq -r .key_store ~/.config/mintswarm/bee-app.json` shows the one in use.
+- To choose one: `MSW_KEY_STORE=<name> store-credentials.sh rotate PEM_PATH` (or `create`).
+- **Moving to another store:** run `rotate` with the new `MSW_KEY_STORE`; once a token mints with the new key, delete the old item, as `rotate` prints: `MSW_KEY_STORE=<old> key-store.sh delete "$(jq -r .keychain_service "$MSW_APP_CONFIG")" "$(jq -r .client_id "$MSW_APP_CONFIG")"`. `rotate` leaves the old item where it is.
+- **A systemd user service** can take the key without decrypting it itself: `LoadCredentialEncrypted=<service>@<client id>:%h/.config/mintswarm/credstore/<service>@<client id>.cred` in the unit, with the config's `keychain_service` and `client_id` written out (a unit file runs no shell), puts it in `$CREDENTIALS_DIRECTORY`, which `key-store.sh` reads first.
+- **The file store is the weakest:** the key is plain text on disk, protected only by its mode. It is never picked automatically and every use prints a warning. It refuses the key file or the `keys` directory when either is a symlink, is not yours, or has any group or other permission. It also refuses when `~/.config` or `~/.config/mintswarm` is a symlink, the usual layout of a dotfiles manager, and when the `keys` directory is inside a git work tree, such as a home directory kept in git. It cannot tell whether `~/.config` is synced, for example by a cloud drive; keep `~/.config/mintswarm/keys` out of any sync.
+- **`pass` commits** each change when the password store is a git repository; the entry is encrypted, but the commit is pushed wherever that store is pushed.
+- **Unlock first.** Reading from a locked keyring needs an unlock prompt: on the desktop a dialogue opens; with no display the prompt may fail at once or wait for an answer that never comes. `key-store.sh` stops every `secret-tool` call after `MSW_KEY_STORE_TIMEOUT` seconds (default 10) and then fails with "the keyring is probably locked; unlock it first"; when the prompt fails at once, `get` fails at once. Either way it never falls back to another store. `pass` may start `pinentry`, which is not bounded the same way. Unlock the keyring or the gpg key before the session starts. Choosing a store never runs the store's tool, so `key-store.sh backend` never prompts.
+
+**What has been verified where.** The Keychain backend on macOS (#14, with `security -i`; and the maintainer's existing item and `bee-app.json` with `key-store.sh`, minting a token and pushing with `push.sh`). Every backend against stubs in `selftest.sh`, including a `secret-tool` that never answers. In the [Linux check](#linux-check), whose runs are recorded on PR #40, against the real tools:
+
+- GNOME Keyring in a D-Bus session: selection, a byte-exact round trip, `delete`, `rotate` then `mint-token.sh jwt`, and failing without the bus with no fallback.
+- `pass` with a throwaway gpg key.
+- `systemd-creds` as root with the host key, with the null key ruled out.
+- The file store with GNU coreutils, including a file owned by another user.
+- No key in any traced argv and no plaintext copy on disk.
+
+A locked collection is checked against a stub `secret-tool` that never answers (`get` and `put` fail within the bound and the stub is stopped). Against GNOME Keyring it counts as verified only for a recorded run whose phase B shows `ok` for the locked step; a `skip` there means that run reached no locked collection, and the `note` line shows how `get` failed. Not verified yet, on a real Linux host:
+
+- Secret Service: GNOME Keyring unlocked at login through PAM; KeePassXC's Secret Service integration (access prompts, a locked database); the desktop prompt on a locked collection; an SSH session without the desktop's bus (expected: a clear error, no fallback).
+- `pass`: a real `gpg-agent` and `pinentry`, hardware keys, and the commit to a git-backed store.
+- `systemd-creds`: `--user` as a non-root user on systemd 256 or later; a real user service reading `$CREDENTIALS_DIRECTORY` through `LoadCredentialEncrypted=`; TPM2 binding on a machine with a TPM, including PCR changes after firmware updates.
+
+### Per-use confirmation
+
+No App's key needs per-use confirmation: the keeper, like `mintswarm-dev-bee`, runs on a remote runner where nobody is at a dialogue to answer it. `create` and `rotate` store every key with plain `put`, without `--confirm`, and record `key_confirm` `none` in the App's config, on every platform and in every key store. A config without `key_confirm` means `none`; `rotate` refuses any other value, such as `keychain-acl`, storing nothing: delete the key-store item and set `key_confirm` to `none`, then rotate again.
+
+`key-store.sh put --confirm SERVICE ACCOUNT [LABEL]` remains a capability of the keychain store that no App uses. It creates the Keychain item with no trusted application (`-T ""` on the stdin of `security -i`, and no `-U`), so every read of the value asks for confirmation in a dialogue, and a read with no GUI session, such as over SSH, fails. It refuses an item that exists already, rather than update it with an access list it cannot see; the check reads attributes only, so it never asks. Every other store refuses `put --confirm`. Answer such a dialogue with "Allow", never "Always Allow", which silently adds `security` to the item's trusted applications. Anyone who relies on it can check once, with a dummy item, that the real `security` behaves as described; `selftest.sh` checks it only against a stub:
+
+```
+printf 'abc\n' | key-store.sh put --confirm msw-selftest t
+key-store.sh get msw-selftest t | cat          # asks; answer Allow; prints abc
+key-store.sh get msw-selftest t | cat          # asks again; answer Deny; get fails
+key-store.sh delete msw-selftest t
+```
+
+## Setup
+
+The App already exists and is installed on `mintswarm/mintswarm`. On another machine, copy `bee-app.json` over, give the machine its own key (Rotation, steps 1 and 2) and then follow steps 3 to 5. On Linux the copied file names no key store, so choose one in step 2, for example `MSW_KEY_STORE=secret-service store-credentials.sh rotate ~/Downloads/mintswarm-dev-bee.<date>.private-key.pem`.
+
+1. **Re-creating the App**, only if it is gone: `store-credentials.sh create bee .mintswarm/dogfood/github/manifests/mintswarm-dev-bee.json` (with `MSW_KEY_STORE` set to choose a key store). `create` refuses to overwrite an existing `bee-app.json`: move it aside first.
+   1. Before anything else it checks the manifest, that `bee-app.json` does not exist and that a key store is available.
+   2. It writes `~/.config/mintswarm/create-mintswarm-dev-bee.html` and starts listening on `127.0.0.1:8765`; when the port is taken it stops there and removes the page. Once it prints `listening on 127.0.0.1:8765; open … in the browser`, open the page in a browser signed in as an owner of the `mintswarm` organisation; it posts the manifest to GitHub, where you confirm the App's name.
+   3. GitHub redirects to `http://127.0.0.1:8765/?code=…&state=…`, where `create` is listening. It accepts only a redirect with its own `state`, then converts the code, stores the key, writes `bee-app.json`, adds `bot_user_id` to it (or, when GitHub's bot user cannot be read, warns and prints the `bot-id` command to run next) and prints the key's fingerprint; compare it with the App's settings page. The client secret and webhook secret are discarded. With no matching redirect within `MSW_MANIFEST_TIMEOUT` seconds (default 600) it gives up; Ctrl-C stops it at once.
+2. **Install the App** on `mintswarm/mintswarm` only (organisation settings, GitHub Apps, `mintswarm-dev-bee`, Configure).
+   1. **Workflows permission**, the maintainer's step on GitHub, for an App created before its manifest asked for `workflows`, such as App 5874301: in the App's settings (organisation settings, Developer settings, GitHub Apps, `mintswarm-dev-bee`, Edit, Permissions & events, Repository permissions), set *Workflows* to *Read and write* and save. Then an owner of the `mintswarm` organisation accepts the updated permissions on the installation (organisation settings, GitHub Apps, `mintswarm-dev-bee`, Configure: review and accept the requested permissions; owners are also emailed); until then the installation lacks the permission and minting a token that asks for it fails.
+   2. Check it, without printing the token, after `git fetch origin <work branch>`: `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo mintswarm/mintswarm --permissions '{"contents":"write","workflows":"write"}' >/dev/null && echo ok`. Do this before the first push that touches `.github/workflows/`; ordinary pushes ask only for `contents: write` and do not depend on it.
+3. **Bot commit identity:** from any worktree of the repository, `bot-identity.sh install`. It needs `bot_user_id` in `bee-app.json`; a copied file without it gets it with `store-credentials.sh bot-id`. Check with `bot-identity.sh status` on a `mintswarm/*` branch.
+4. **Check the token works:** `bot-gh.sh api repos/{owner}/{repo} --jq .full_name` prints `mintswarm/mintswarm`.
+5. **Run the self-test** after changing any script: `selftest.sh`. Its re-classification `split` cases and its `msw-state.py short-title read` and `set` cases read the analysis frontmatter, so they need `MSW_RUST_BIN` set to a built `mintswarm-runner` (`make -f Makefile cargo-build -- -p mintswarm-runner`, then `MSW_RUST_BIN=build/target/debug/mintswarm-runner`, as the `github-selftest` gate runs it); without it they print `skip`.
+
+The include from step 3 makes every commit on a checked-out `mintswarm/*` branch the bot's, including the maintainer's own: those branches are reserved for the factory. It does not apply where `HEAD` is detached: on a detached checkout, and in commands run by a separate git process during a rebase, such as `rebase --exec` or `rebase --continue` after a conflict. The commits the rebase itself rewrites are the bot's. For the other cases, give the identity explicitly:
+
+```
+git -c user.name='mintswarm-dev-bee[bot]' -c user.email='359856778+mintswarm-dev-bee[bot]@users.noreply.github.com' rebase --continue
+```
+
+`tool push` refuses any commit that is not the bot's, so a slip is caught before it leaves the machine.
+
+## Rotation
+
+1. In the App's settings on GitHub, generate a new private key. The browser downloads `mintswarm-dev-bee.<date>.private-key.pem`.
+2. `store-credentials.sh rotate ~/Downloads/mintswarm-dev-bee.<date>.private-key.pem`. It stores the key under the same service and account in the recorded key store (or in `MSW_KEY_STORE` when set), reads it back to compare fingerprints, updates `key_fingerprint`, `key_store` and `key_confirm` in `bee-app.json`, deletes the downloaded file (`--keep` keeps it) and prints the fingerprint.
+3. Mint a token with the new key: `bot-gh.sh api repos/{owner}/{repo} --jq .full_name`.
+4. Only then delete the old key in the App's settings, matching it by fingerprint.
+
+Before the first `create` or `rotate` on a machine, check once that the key store works, with a dummy item (add `MSW_KEY_STORE=<name>` to each line to check a store other than the one chosen automatically):
+
+```
+key-store.sh backend                                   # the store that will be used
+printf 'abc\n' | key-store.sh put msw-selftest t
+key-store.sh get msw-selftest t | cat                  # prints abc; get refuses a terminal
+key-store.sh delete msw-selftest t
+```
+
+## Keeper
+
+The keeper, `mintswarm-dev-keeper` (id 5934949) here, is the landing identity of #29, the App that merges pull requests into the work branch (`master` here), and the control plane's App: it receives the repository's webhook (`crates/server/README.md`). It is a separate App so that its key, the only one allowed to bypass the ruleset on the work branch, is never the runner's. `land.py` is the only script that acts as it (Session procedure, steps 13 and 18); `mintswarm-server comment`, which posts the session's keeper comments, `mintswarm-server assign|release`, which assign and release the owner for the needs_input and external-steps waits, and `mintswarm-server token --role keeper`, the session's minter, act as it with the config `MSW_KEEPER_CONFIG` names (default `~/.config/mintswarm/keeper-app.json`) and refuse the bee's; `mint-token.sh` and `bot-gh.sh` can act as it with `MSW_APP_CONFIG=~/.config/mintswarm/keeper-app.json`.
+
+| | |
+| --- | --- |
+| Permissions | `contents`, `pull_requests`, `issues`, `issue_types` and `issue_fields` write; `checks` write, for its `mintswarm/*` check runs such as `mintswarm/cla`; `actions` write, to approve a fork pull request's pending workflow runs (`POST /repos/{owner}/{repo}/actions/runs/{run_id}/approve`); `statuses` and `metadata` read; organisation `members` read, so that the keeper sees private organisation membership, without which GitHub shows a member's `author_association` as `CONTRIBUTOR`; the webhook receiver's events; a webhook URL and secret set by hand in the App's settings; private (`manifests/mintswarm-dev-keeper.json`) |
+| Config | `~/.config/mintswarm/keeper-app.json` (`MSW_KEEPER_CONFIG`), never `bee-app.json`; its slug must be in `tracker.actions.merge.apps` |
+| Key | the service `keeper-app.json` names as `keychain_service` (`<slug>-private-key` when `create` made it; ours keeps the service it was created with), the client id as account, label `<slug> GitHub App private key`; stored without per-use confirmation (`key_confirm` `none`), in the same key stores as the bee's but under its own service, and never in the bee's item or config |
+
+**Creating it**, on the maintainer's machine:
+
+```
+.mintswarm/dogfood/github/store-credentials.sh create keeper .mintswarm/dogfood/github/manifests/mintswarm-dev-keeper.json
+```
+
+It runs as for `mintswarm-dev-bee` (Setup, step 1), with a browser signed in as an owner of the `mintswarm` organisation, and stores the key in `MSW_KEY_STORE` when set, otherwise in the first available store. It refuses to start when `keeper-app.json` exists and when `MSW_KEEPER_CONFIG` points at the bee's config. If GitHub answers for another App, nothing is stored. If only the bot user lookup fails, the key and `keeper-app.json` are stored without `bot_user_id`, and `create` prints the `bot-id` command that records it. Whenever it fails after the code was used, the App exists on GitHub without a usable setup here: it prints the App's id and says to delete that App and run `create` again, and, when the key had been stored already, the `key-store.sh delete` command for its item. Compare the printed fingerprint with the App's settings page.
+
+**Rotation:** generate a new key in the App's settings, then rotate; the item is replaced in place:
+
+```
+MSW_APP_CONFIG=~/.config/mintswarm/keeper-app.json store-credentials.sh rotate ~/Downloads/mintswarm-dev-keeper.<date>.private-key.pem
+```
+
+**The maintainer's admin steps,** needed before the first landing in the session. They need the organisation's admin rights, so the scripts never run them:
+
+1. **Create** the App, as above.
+2. **Install** `mintswarm-dev-keeper` on `mintswarm/mintswarm` only: organisation settings, GitHub Apps, `mintswarm-dev-keeper`, Configure, "Only select repositories".
+3. **Allow it to bypass the ruleset on the work branch (`master` here), for pull requests only.** In the repository settings, Rules, Rulesets, the ruleset that targets the work branch: under Bypass list, add `mintswarm-dev-keeper` and set it to "For pull requests only". Through the API this is one entry in the ruleset's `bypass_actors`, with the keeper's App id from `keeper-app.json`:
+
+   ```
+   {"actor_type": "Integration", "actor_id": <app id>, "bypass_mode": "pull_request"}
+   ```
+4. **Create the ruleset `mintswarm-glossary-branches`** (id 28353558 here), before the first glossary PR (Session procedure, step 18). It targets `refs/heads/mintswarm-glossary/**`, with the rules creation, update, deletion and non_fast_forward, and its only bypass actor is the bee, `mintswarm-dev-bee` (id 5874301 here, the `app_id` of `bee-app.json`), set to "Always". Only the bee can then write a glossary branch, which is what lets `land.py --glossary` trust the head branch rather than a label. Through the API, `POST repos/mintswarm/mintswarm/rulesets` with:
+
+   ```
+   {"name": "mintswarm-glossary-branches", "target": "branch", "enforcement": "active",
+    "conditions": {"ref_name": {"include": ["refs/heads/mintswarm-glossary/**"], "exclude": []}},
+    "rules": [{"type": "creation"}, {"type": "update"}, {"type": "deletion"}, {"type": "non_fast_forward"}],
+    "bypass_actors": [{"actor_type": "Integration", "actor_id": <bee app id>, "bypass_mode": "always"}]}
+   ```
+
+5. **The memory store's ruleset `mintswarm-memory-store`** names the keeper as its only bypass actor, in pull-request mode, so that only the keeper merges into `mintswarm-memories`, through PRs. `mintswarm-server project setup memories` creates it, with `mintswarm-memory-change-branches` for the bee, while the maintainer signs in through the envoy (see `crates/server/README.md`).
+
+**Never add it to `mintswarm-factory-branches`**, the ruleset on `mintswarm/**`: the keeper lands pull requests and never writes factory branches. **Never add the keeper to `mintswarm-glossary-branches`** either: it lands glossary PRs and never writes their branches.
+
+**Kill switch:** remove the keeper from the bypass list of the ruleset on the work branch to stop it landing anything at once: GitHub then refuses `land.py`'s merge call, so it exits 1 and merges nothing. Uninstall the App from `mintswarm/mintswarm` as the hard stop. Neither needs its key.
+
+## Session procedure
+
+The session runs these procedures through its session skills under `.claude/skills/`, one Claude Code skill per procedure, each user- and model-invoked (`/msw-<procedure>`), with an `allowed-tools` entry naming exactly the one script it runs:
+
+| Skill | Steps it runs | Entry script |
+| --- | --- | --- |
+| `msw-new-job` | a job's worktree, `inputs/issue.md` (and `--refresh`), Pipeline state, steps 5, 12 and 17 | `new-job.sh` |
+| `msw-save-output` | saving an analysis, plan, design or decomposition and handing it over (**Job inputs**); the plan floor's first run; step 12 | `save-output.sh` |
+| `msw-commit` | step 15 | `commit.sh` |
+| `msw-plan-package` | the plan decision, shadow record, TL;DR and approval package (`.mintswarm/dogfood/plan-approval/README.md`), steps 9 and 16 | `plan-package.sh` |
+| `msw-judged-plan` | a judged-80 plan approval, steps 14 and 16 | `judged-plan.sh` |
+| `msw-record-approval` | step 14, for plans, designs and decompositions | `record-approval.sh` |
+| `msw-ship` | **First push (ship)**, then the dependency inputs | `ship.sh` |
+| `msw-address` | **Address round (address)**, then the dependency inputs | `address.sh` |
+| `msw-post-review` | a review round's artefact, PR review and inline findings, and keeping the round | `post-review.sh` |
+| `msw-pr-ready` | steps 3 and 4 | `pr-ready.sh` |
+| `msw-landing-pre` | landing steps 2 and 3 (`.mintswarm/dogfood/landing/decision.py`) | `landing-pre.sh` |
+| `msw-landing-post` | landing steps 5 and 6, step 16 | `landing-post.sh` |
+| `msw-judged-land` | a judged-80 landing, steps 6 and 13 | `judged-land.sh` |
+| `msw-land` | step 13 for a PR the maintainer approved, step 18's landing with `--glossary`, and step 6 | `land.sh` |
+| `msw-judged-decomposition` | a judged-80 decomposition approval and the children, step 11 | `judged-decomposition.sh` |
+
+A helper several skills share lives in the directory of one owner skill, listed once in `MSW_HELPERS` of `msw-new-job/common.sh`; the others reach it through `msw_helper`:
+
+| Helper | Owner skill | Callers |
+| --- | --- | --- |
+| `common.sh` | `msw-new-job` | every skill script, sourced first |
+| `pipeline-state.py` | `msw-new-job` | new-job, and through `msw_pipeline_state` save-output, plan-package, judged-plan, record-approval, pr-ready, judged-decomposition, finish |
+| `deps.sh` | `msw-ship` | ship, address |
+| `keep.sh` | `msw-post-review` | post-review |
+| `plan-record.sh` | `msw-plan-package` | plan-package, judged-plan |
+| `package.py` | `msw-plan-package` | plan-record, plan-package, judged-plan, judged-decomposition |
+| `finish.sh` | `msw-land` | land, judged-land |
+| `resolve-threads.sh` | `msw-land` | judged-land |
+| `preconditions.py` | `msw-judged-land` | judged-plan, judged-land, judged-decomposition, record-approval, resolve-threads, landing-pre |
+
+Every refusal prints a `refused: <code>` line to stderr, then a human message, and exits 1. The code is the contract: callers and tests match only the code, and the wording beside it may change. Any other failure exits 2; `landing-pre.sh` exits 3 while a CI check is pending, a wait rather than a refusal.
+
+| Code | Meaning | Printed by |
+| --- | --- | --- |
+| `factory-branch` | the script's checkout is on a `mintswarm/*` or `mintswarm-glossary/*` branch, or its branch cannot be read | `common.sh`, for the five merge and approval scripts |
+| `no-job-dir` | the job has no `.mintswarm/job/` under the main checkout's `.mintswarm/worktrees/` | `common.sh` |
+| `unknown-helper` | a helper name not in `MSW_HELPERS` | `common.sh` |
+| `document-invalid` | a document is neither a saved stage document, which opens with its frontmatter, nor a transcript, or `tool save-output` refuses it | `common.sh`, for save-output, plan-package, judged-plan and judged-decomposition |
+| `job-exists` | the job's worktree is there already | new-job |
+| `round-mismatch` | `outputs/review.md` is not the round given | post-review |
+| `no-result-record` | `outputs/review.result.json` is missing beside the saved review | post-review |
+| `pr-not-found` | no PR has the job's head branch | pr-ready, post-review, landing-pre, landing-post, judged-land |
+| `no-landing-record` | `outputs/landing-record.binding` is missing or holds no URL | judged-land |
+| `no-plan-approval` | the issue has no keeper `plan approved` record naming its approver | landing-pre |
+| `not-mergeable` | the PR did not become mergeable | judged-land |
+| `head-mismatch` | the landing record, the PR head and the pushed branch differ | judged-land, and `preconditions.py` |
+| `pr-not-approved` | the PR is not `APPROVED` and `CLEAN`, or is a draft | land |
+| `checks-not-green` | a check is pending, failing or missing | land `--glossary`, and `preconditions.py` |
+| `digest-mismatch` | the approved file is not the package's or the record's digest | record-approval, and `preconditions.py` |
+| `record-tool` | the decision record is not the expected tool and version | `preconditions.py` |
+| `base-mismatch` | the plan decision read another base than the job's | `preconditions.py` |
+| `floor-hit` | a floor rule outside the waived ones hit, or the floor layer is unusable | `preconditions.py` |
+| `floor-failed` | the decomposition floor did not exit 0 | `preconditions.py` |
+| `low-confidence` | the judgement is unusable, or its confidence is not an integer of at least 80 | `preconditions.py` |
+| `hard-trigger` | a hard trigger other than `credentials` | `preconditions.py` |
+| `no-changes` | the change lists no changed path | `preconditions.py` |
+| `protected-path` | the change or the plan's footprint touches a protected path, renames included | `preconditions.py` |
+| `unanswered-question` | a `blocking-questions` hit no keeper Q&A record answers word for word | `preconditions.py` |
+| `related-stop` | the plan's or the decomposition's related list holds a `duplicate` or `contradicts` row, whether or not a question names it | `preconditions.py` |
+| `watcher-failed` | `watch-plan-approvals.py` exited non-zero | `preconditions.py` |
+| `no-approval-line` | `watch-plan-approvals.py` printed no matching `hand-set` line | `preconditions.py` |
+| `approver-not-owner` | the approving comment is not by the issue's owner | `preconditions.py` |
+| `approver-bot` | the approving comment is by a bot | `preconditions.py` |
+| `approver-no-write` | the owner has no write, maintain or admin permission | `preconditions.py` |
+| `comment-edited` | the approving comment was edited | `preconditions.py` |
+| `comment-before-package` | the approving comment predates the latest package | `preconditions.py` |
+| `not-approve` | the approving comment's first line is not `approve` (or, for a plan, `/approve-plan`) | `preconditions.py` |
+| `unreadable-input` | an input the check cannot read; every check fails closed on it | `preconditions.py`, and `msw_check` when a check printed no code |
+| `usage` | the check's arguments are wrong | `preconditions.py` |
+
+- **Which copy runs.** A session uses the skills of the checkout or worktree it runs in, as the maintainer decided (https://github.com/mintswarm/mintswarm/issues/1113#issuecomment-7351833985), so skills can be tried out in a worktree. Every script resolves its root from its own location (`git -C <its directory> rev-parse --show-toplevel`) and reaches its helpers and the dogfood scripts by absolute path from there, never from the shell's directory. The ten non-merging skills run `bash .claude/skills/<skill>/<script>` from the checkout's root.
+- **The five merge and approval skills** (judged-land, land, record-approval, judged-plan and judged-decomposition) name their script through `${CLAUDE_SKILL_DIR}`, so the copy beside the skill Claude Code loaded runs, whatever the shell's directory. If a Claude Code version does not substitute it, they fall back together to the relative form, with an instruction to `cd` first to the checkout the skill was loaded from. Their scripts refuse with `factory-branch` before any write when their checkout is on a factory branch, which catches an accidental run of a job's copy but not an edited copy.
+- **Residual risk.** No check proves a copy is unedited: if Claude Code loads a job worktree's skills, an edited merge or approval script there runs under its skill's one-turn grant, and a person's own worktree or the main checkout runs whatever it holds. Stage subagents have no `Skill` tool and there is no standing `Bash` rule, so no subagent gets a pre-approved script. The remaining guard is review: every change to `.claude/skills/` and `.claude/settings.json` is a `PROTECTED` path and a require-human landing path, so it goes to the maintainer.
+- **Settings.** `.claude/settings.json` holds only `Skill(<name>)` and `Skill(<name> *)` rules for the fifteen skills. A skill's `allowed-tools` lets its script run during the turn that invokes it, and no script's steps cross turns: each finishes within its invoking call, and a resume re-invokes the skill. A standing relative `Bash` rule would pre-approve whatever a job worktree holds at that path for every agent with `Bash`, so none is written, and the five merge and approval scripts never get one.
+- **The judged checks.** The judged-80 policy (threshold 80, the waived `credentials` trigger, the waived floor rules `require-human-paths` and `require-human-components`, and a plan's blocking questions answered by a keeper Q&A record) and the full `PROTECTED` list, the files the judged paths run or trust, are constants of `.claude/skills/msw-judged-land/preconditions.py`. Its `selftest.py` is the `session-skills-selftest` gate.
+- **Glossary PRs.** Proposing a glossary PR stays the documented `tool glossary propose` command of step 18; `msw-land --glossary` lands it.
+
+Every push, PR, issue and artifact the session makes as the runner goes through these scripts, or through the runner tools `mintswarm-runner tool ship`, `tool address` and `tool pr open`, with every artefact through `publish.sh` (step 5; `.mintswarm/dogfood/README.md`, "Ship", "Address" and "Artefacts and PRs"); plain `git push` and plain `gh` are never used for factory work.
+
+The session mints its bee tokens with `mintswarm-server token` (`crates/server/README.md`), run after `git fetch origin <work branch>` through the work-branch checkout's `runner-at-base.sh --server --head origin/<work branch>` (`.mintswarm/dogfood/README.md`, "Running a ported tool"), so the minter is built at the work branch's tip. Each mint captures the token into `msw_token` and chains its command with `&&`, so a failed mint runs nothing rather than the command with an empty token.
+
+**First push (ship):** a job's first push, draft PR, handoff artefact, Pipeline state and `in review` state are one `tool ship` run (`.mintswarm/dogfood/README.md`, "Ship"). After `git fetch origin <work branch>`, with the job worktree as the working directory and the staged work in its index, run it through the work-branch checkout's runner-at-base.sh, with one token:
+
+```
+msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
+  --permissions '{"contents":"write","pull_requests":"write","issues":"write"}')" && MSW_TOKEN="$msw_token" \
+  bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh ship --worktree . --repo <repo> --issue <issue> \
+  --branch mintswarm/<id>-<slug> --work-branch <work branch> --title 'feat(<components>): …' \
+  --body-file <file> --handoff <saved document or transcript> [--round N] [--refs]
+```
+
+The body file is written as step 2 says: the session saves the implement reply first, renders the handoff's verification rows from that saved handoff onto the PR description, and passes the same saved handoff to `--handoff`. When the change touches `.github/workflows/`, add `"workflows":"write"` to the token and `--workflows-write`; with external steps (step 8), add `--refs`. Then run the dependency-inputs step, which ship neither produces nor reads. Steps 1, 2 and 12 stay the forms for pushes, PRs and state writes outside ship and address. A ship that fails on authentication is rerun with a freshly minted token and resumes at the failed step.
+
+**Address round (address):** each address round's commit, review inputs, push, the round's `address` artefact and `in review` state are one `tool address --worktree . N` run (`.mintswarm/dogfood/README.md`, "Address"). After `git fetch origin <work branch>`, with the job worktree as the working directory and the round's staged work in its index, run it through the work-branch checkout's runner-at-base.sh, with one token:
+
+```
+MSW_TOKEN="$(<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh token '{"contents":"write","pull_requests":"write","issues":"write"}')" \
+  bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh address --worktree . N --repo <repo> --issue <issue> \
+  --branch mintswarm/<id>-<slug> --work-branch <work branch> --title 'feat(<components>): …' \
+  --address <saved document or transcript>
+```
+
+After a rebase round, fetch the branch's old tip and add `--force-with-lease=<sha the branch has on GitHub>`; without it address never forces (`.mintswarm/dogfood/README.md`, "Address", **Force**). When the change touches `.github/workflows/`, add `"workflows":"write"` to the token and `--workflows-write`. Then run the dependency-inputs step, which address neither produces nor reads. An address round that fails on authentication is rerun with a freshly minted token and resumes at the failed step.
+
+**Merge triage:** after a merge or rebase round that resolved conflicts with the work branch (step 15), the re-review starts with a merge triage on the cheap model, never with a full review. Gates still run on the merge as on any push. With the job worktree as the working directory:
+
+1. Write the inputs under `.mintswarm/job/inputs/`: `merge.patch`, the merge's `git show --cc <merge commit>` or, for a rebase round, the range-diff of the old and new branch; `resolutions.md`, one entry per conflicted path and how it was resolved; `work-branch.patch`, `git diff <old merge base> <new merge base>` limited to the paths the change touches and to `AGENTS.md`, `CONTRIBUTING.md`, `docs/conventions/` and `.mintswarm/config.yaml`; with `issue.md` and `vcs.json` as for review.
+2. Dispatch `msw-merge-triage`.
+3. Save its reply with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh save-output --round N <transcript> .mintswarm/job/outputs/merge-triage.md`, N being the next review round.
+4. Publish it with `publish.sh --issue <issue> --result .mintswarm/job/outputs/merge-triage.result.json` (step 5).
+5. Keep it as review round N: `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> keep-round --worktree . review N --head SHA --rounds DIR --merge-triage`, SHA being the merge head.
+
+Then route on its frontmatter's `verdict`:
+
+- `clean`: the re-review has passed; the kept round reads as a passed review round on the merge head (`.mintswarm/dogfood/landing/README.md`, "Collect the facts").
+- `investigate`: lay the triage out with `tool job-inputs` (**Job inputs**) on `.mintswarm/job/outputs/merge-triage.result.json`, which puts it at `.mintswarm/job/inputs/artefacts/merge-triage.md`, write `.mintswarm/job/inputs/merge-review.md` holding the one line `Points: artefacts/merge-triage.md`, and dispatch `msw-review` as review round N+1. It judges only the triage's points, never the whole change, and its findings go through the usual post-review and address loop; each later review round of that loop gets the same `merge-review.md`.
+- `failed`: re-run the triage once with the failure named. When it fails again, write `merge-review.md` holding `Points: resolutions.md` and dispatch `msw-review` scoped to the resolutions, each listed resolution a point, and keep no triage round.
+
+The scoped review is keyed on `merge-review.md` alone: a review round without it reviews the whole change. When the merge re-review ends, on a `clean` triage kept or on a scoped review round that passes and is kept, remove `merge.patch`, `resolutions.md`, `work-branch.patch` and `merge-review.md` from `.mintswarm/job/inputs/`, and `merge-triage.md` with its `merge-triage.result.json` from `.mintswarm/job/inputs/artefacts/`, so no leftover input reaches a later round.
+
+A kept merge triage round takes a review round number but does not count against `pipeline.review.max_rounds`: the cap counts the rounds of the review stage only, those whose kept directory holds `review.md`. The scoped review rounds after it count as any review round.
+
+**Job inputs:** a job receives the documents earlier stages saved from their result records, through `tool job-inputs` (`.mintswarm/dogfood/README.md`, "Ported tools"); no step copies an artefact file by hand. Every skill save writes a result record beside the document it saves, and `msw-save-output` runs the tool on the record it saves. After `git fetch origin <work branch>`, with the receiving job's worktree as the working directory, run it through the work-branch checkout's runner-at-base.sh on the result record of each upstream document the stage reads, for a new job and again on a refresh, after an upstream document is saved again:
+
+```
+bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> job-inputs --worktree . \
+  <upstream worktree>/.mintswarm/job/outputs/<name>.result.json ...
+```
+
+For each record it copies the one document the record lists, checked against the record's sha256, into `.mintswarm/job/inputs/artefacts/` under the document's file name, with the record beside it. It is all or none: a sha256 mismatch, a record that does not list exactly one output, a relative recorded path with no upstream worktree, two records naming one file, or a target named `parent` or `rounds` exits 1; usage, a working directory without `.mintswarm/job`, or a record or document it cannot read exits 2; neither writes anything. It replaces only the files it writes. `issue.md`, `ancestors.md`, parent artefacts and the per-round inputs under `inputs/rounds/` keep their own steps.
+
+1. **Push:** with the job worktree as the working directory, run `tool push` through the work-branch checkout's runner-at-base.sh:
+
+   ```
+   msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
+     --permissions '{"contents":"write"}')" && MSW_TOKEN="$msw_token" \
+     bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh push --worktree . mintswarm/<id>-<slug> \
+     --repo <repo> --work-branch <work branch>
+   ```
+
+   `<repo>` and `<work branch>` come from `.mintswarm/dogfood/project-setup.yaml`, and the token is never printed. After a rebase, add `--force-with-lease=<sha the branch has on GitHub>`. On exit 2 with a `workflows: write` line, mint with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> --permissions '{"contents":"write","workflows":"write"}'` and add `--workflows-write`. No script runs from the job worktree's copy: the job branch is what is being pushed, and its scripts are not trusted. The token is minted before runner-at-base.sh may build the tool at the base, and a cold build can outlast it, so a push that fails for authentication is retried with a freshly minted token.
+2. **Open the PR** as a draft with `tool pr open`, never with `gh pr create`, run through `runner-at-base.sh` (`.mintswarm/dogfood/README.md`, "Running a ported tool") with a bee token minted into `MSW_TOKEN` in the same shell:
+
+   ```
+   msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
+     --permissions '{"pull_requests":"write","issues":"write"}')" && MSW_TOKEN="$msw_token" \
+     bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh pr --worktree . open --repo mintswarm/mintswarm \
+     --head mintswarm/<id>-<slug> --base <work branch> --title 'feat(<components>): …' --body-file <file> \
+     --issue <id> --config-commit "$(git rev-parse origin/<work branch>)" [--labels NAMES]
+   ```
+
+   `<components>` is the issue's components, comma-separated in the issue's order with no spaces, for example `feat(domain,agents): …`.
+
+   `<file>` is the PR description followed by the `## Verification` section the saved handoff's frontmatter renders to. When the implement stage's reply is still a transcript, the session saves it first, with the job worktree as the working directory, N being the implement round that produced the reply, the same N ship takes as `--round`, and renders from that saved handoff:
+
+   ```
+   bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh save-output --round N <transcript> .mintswarm/job/outputs/handoff.md
+   bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter render .mintswarm/job/outputs/handoff.md --key verification >><file>
+   ```
+
+   The handoff's prose holds no verification table, so the rows reach people only through this section. The same saved handoff is the file passed to `tool ship --worktree . --handoff` (First push).
+
+   The tool prints the PR's number. A rerun for a branch that already has an open PR opens no second one: it labels that PR and prints its number. It records `pr_opened` for the issue, its item read with the repository config at `--config-commit`, through `project-setup.yaml`; exit 2 after the number names a PR that is open with the fact not recorded, which the session reports, opening nothing again.
+3. **Request review:** `request-review.py <number> --branch mintswarm/<id>-<slug> --base <base commit>`. The reviewers are the code owners it chooses: one user code owner for each approval group of the paths the PR changes, as few as cover them all, from CODEOWNERS at the base. GitHub requests team code owners itself.
+4. **Ready for review:** this step runs when the draft step 2 opened becomes ready, after `bot-gh.sh pr ready <number>` and `request-review.py` run again. Post one comment on the PR asking for approval, stating the plan and landing modes (`pipeline.plan.approval.mode` and `pipeline.landing.mode` at the base), with the full URLs of the plan artifact, the plan's `assessment` artifact when one ran (under plan `shadow` and `judged`), the approval package comment (or the auto-approval comment), in `shadow` mode of `pipeline.plan.approval` the plan's shadow-record comment, and, in `shadow` mode of `pipeline.landing`, the landing shadow-record comment. Under landing `human` no landing floor, stage or decision runs, and this comment is the change's package record. The landing sequence that posts it once review has passed (keep the round, collect the facts and, with `tool ancestor-decisions`, the ancestor decisions, run the landing floor, the landing stage and the landing decision, post the comment) is in the docstring of `.mintswarm/dogfood/landing/decision.py`. Then assign the PR to the same code owners: `assign-approvers.py assign <number> pr --base <base commit> --branch mintswarm/<id>-<slug>`. A draft PR is not assigned until it is marked ready.
+5. **Issues, comments and artifacts:** `bot-gh.sh api …` or `bot-gh.sh issue …`, except the comments that are evidence: approval records, steers, in-flight decisions, Q&A records and command answers (steps 11, 13, 14 and `.mintswarm/dogfood/plan-approval/README.md`). Each is posted as the keeper after `git fetch origin <work branch>`, with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> comment --repo <repo> --issue <number> --body-file <file> [--marker steer]`, `<repo>` as in the token passages; it mints the keeper's token itself and prints the comment's URL. Approval records carry their own marker lines and go without `--marker`. On exit 1 with a line saying the comment was posted, do not post it again (`crates/server/README.md`). Every artefact the session publishes goes through `.mintswarm/dogfood/github/publish.sh`; nothing else creates or updates an artefact. It publishes as the bee, with `$MSW_TOKEN` or a token it mints with `'{"issues":"write"}'`, through `tool artefact` built at the work branch, in one of three forms:
+
+   - `publish.sh --issue <issue> --result <path>.result.json`: a saved output, its kind and sha256 from the result record and its bytes, sent unchanged, from the `.md` beside it;
+   - `publish.sh --issue <issue> --kind <kind> --file <file>`: an output no saver records, such as the plan-approval `decision.json`, the landing decision record `landing.json` or the landing stage's `landing.md`, sent in its canonical form;
+   - `publish.sh --issue <issue> --state <file>`: the issue's pipeline state, updated in place.
+
+   The helper names a published artefact by the rendered rule, `mintswarm-runner tool artefact-name --kind <kind> --issue <issue> --round <round>` (for example `Decision 850 r2`), never by a name the session types. The round is counted per issue and kind by the helper: it reuses the round already holding the same canonical bytes, so identical bytes are never published twice, and otherwise takes the first round no artefact carries; an artefact is never overwritten. It reads the artefact back by number and prints one binding line, `<kind> <sha256> <artefact number> <html_url>`, when the canonical sha256 of GitHub's body equals the bound one; on a mismatch it exits 1 with nothing on stdout, and the artefact it created stays as an unbound round. The pipeline state is the one exemption from rendered names: it has no artefact kind, keeps its one name, `Pipeline state`, and is updated in place by `--state`. The skills reach the helper through `msw_publish`, `msw_publish_kind` and `msw_publish_state` in `.claude/skills/msw-new-job/common.sh`; `tool ship` and `tool address` publish the handoff and address artefacts through the same core in the runner.
+6. **Merged or closed:** `assign-approvers.py release <number> pr`. An escalation after the last review round needs no new assignment, because the PR has been assigned since it became ready (step 4); the escalation comment gives the full URL of the last review round's artefact.
+7. **`needs_input`:** post one comment on the issue with the blocking questions and the full URL of the artefact that raised them, the questions rendered from the saved artefact's frontmatter with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter render <artefact path> --key questions`, then `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> assign --repo <repo> <issue> needs_input`, run as in step 5, which assigns the issue's owner as the keeper: its author, or the author of the nearest ancestor a person filed when a bot filed it, and prints that login. When the maintainer has answered and the session resumes the job, run `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> release --repo <repo> <issue> needs_input` likewise. Exit 1 with no person-filed ancestor, or with GitHub leaving the assignee unchanged, is reported to the maintainer and not retried (`crates/server/README.md`).
+8. **External steps:** when the plan's footprint has a non-empty `external_steps`, the PR body links the issue with `Refs #<issue>` instead of `Closes #<issue>`, so the merge leaves the issue open and it shows under "Assigned to me". After the merge, post one comment on the issue listing the steps, with the full URLs of the merged PR and the plan artifact, then `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> assign --repo <repo> <issue> external_steps`, run as in step 5, which assigns the issue's owner, as in step 7, with exit 1 handled as there. When the maintainer reports the steps done, run `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> release --repo <repo> <issue> external_steps` likewise, then `bot-gh.sh issue close <issue>`.
+9. **Plan approval:** the issue's owner, as in step 7, is assigned when the plan is published and released when the maintainer decides, as `.mintswarm/dogfood/plan-approval/README.md` describes. The maintainer may decide in the session or on the issue; approvals on the issue are picked up as step 14 describes.
+10. **Address round answering a human review:** when an address round that answers a human reviewer's `CHANGES_REQUESTED` review has been pushed with `tool address`, re-request review from that reviewer: `request-review.py <number> --branch mintswarm/<id>-<slug> --base <base commit>`, and check that the printed logins include them. `request-review.py` never skips a reviewer who has already reviewed. For a reviewer it did not choose, such as one who is not a code owner, use instead:
+
+    ```
+    bot-gh.sh api --method POST repos/{owner}/{repo}/pulls/<number>/requested_reviewers -f 'reviewers[]=<login>'
+    ```
+
+    Then post one comment on the PR with the round's summary and the full URL of the address artefact, ending with the `## Responses` section the saved address document's frontmatter renders to, `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter render <saved address document> --key responses`, and assign the PR with `assign-approvers.py assign <number> pr --base <base commit> --branch mintswarm/<id>-<slug>`, as in step 4. This step follows `CHANGES_REQUESTED` only, not a `COMMENTED` review. While a re-requested reviewer is still in the PR's `requested_reviewers`, their earlier approval or change request is not current: the PR is not merged, and the landing floor's `review-requests` rule is a hit. A first request, from step 3, is not a re-request and does not make it a hit.
+
+11. **Decomposition:** an issue is split into children in this order.
+    1. When the analysis of an implementation issue is published, run `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> reclassify split <issue> --repo <repo> --setup <work-branch checkout>/.mintswarm/dogfood/project-setup.yaml --analysis <path> --analysis-url <artifact html_url> --base <base commit>`, run as in step 5, with the analysis as published. It acts as the keeper and takes the types from the `kinds` of the tracker mapping at the base commit (`crates/server/README.md`). An exit of 1 or 2 is handled as `needs_input` (step 7). `kind: implementation` means no split: the issue goes on to plan.
+    2. Update the `<!-- mintswarm: state -->` comment to the printed `state:` text, when one is printed.
+    3. Dispatch decompose as a new job whose `issue.md` has the printed `kind:`, and hand it the analysis with the **Job inputs** step, on the analysis's result record. The analyse job's inputs are never edited. Once decompose's decomposition is saved, and before assess-decomposition runs, apply the decomposition floor from the decompose job's worktree: `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh decomposition-floor --worktree . --decomposition <path> --issue-document <issue.md path> --base <base commit>`. Exit 1 reruns decompose once, with the floor's reasons as a steer; a second hit, or exit 2, is handled as `needs_input` (step 7). A clean result goes on to the assessment, dispatched after step 20 gives it its tracker inputs and seed, and the decomposition approval package (item 4) states the floor's `floor: clean` line.
+    4. The comment that asks the maintainer to approve the decomposition (the decomposition approval package) opens with the line `<!-- mintswarm: decomposition approval package -->`, then `Decomposition sha256: <sha256 from the decomposition's binding line>`, then, from the third line with no blank line before it, the binding list with the `decomposition` and `analysis` entries, both approved, each the kind, sha256 and artefact number of the binding line the publish helper prints for it (the analysis's got by publishing its result record again, which reuses its round), as "The approval package" in `.mintswarm/dogfood/plan-approval/README.md` lays the list out and `judged-decomposition.sh` writes it, then the printed `package:` line, when there is one, and ends with the output of `watch-plan-approvals.py --commands decomposition`. Once it is posted, run the `msw-package-request` skill with the issue, `decomposition` and the package's URL, which records the request. Once the decomposition's assessment is saved and published, and before the package is posted, run `msw-state.py verdict set <issue> decomp <band> --base <base commit>` with the band of the assessment's envelope: the `envelope.band` that `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter show <assessment path>` prints (step 16). The package's assessment and doubt lines are the output of `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter render <assessment path> --key envelope`. After its list items, the package holds the decomposition's related list, each overlaps, depends_on, blocks, supersedes, duplicate and contradicts row with its evidence, or `None.`: the output of `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh frontmatter render <decomposition path> --key related`, as `judged-decomposition.sh` puts it in its package.
+    5. Decompositions are always approved by a human. The maintainer answers the package with a comment whose first line is the command:
+       - `approve`: post the `decomposition approved` record `tool approval-record` prints on the issue with `mintswarm-server comment`, run as in step 5, as step 14 describes, then release the issue with `assign-approvers.py release <issue> plan` and file the children, as in the next item, with `.claude/skills/msw-judged-decomposition/file-children.py` and a bee token minted with `'{"issues":"read"}'` in `MSW_TOKEN`: its exit 3 means filed, a `link_changed` not recorded, which the session reports before it goes on to `implementing`. The `msw-record-approval` skill posts the record and records the decision and the decomposed root. A decomposition the maintainer approves in the session gets the same record, by step 14's route for an approval given in the session. A filing that `check-parent` stops, before or between children (item 6), leaves the issue `escalated` (steps 7 and 12). Once every child is filed, set `implementing` with `field state set implementing`, as step 12 defines the write: a decomposed parent stays `implementing` until all its children are done, and `blocked` means open blocked-by dependencies only.
+       - `changes`: release the issue, apply the comment as a steer under "Decisions and notes" in a new decompose job's `issue.md` (with the line `<!-- mintswarm: steer -->`, as in `.mintswarm/dogfood/plan-approval/README.md`), hand it the previous decomposition with the **Job inputs** step, on that decomposition's result record, and run decompose again. The revision gets a new package, from item 4.
+       - `reject`: release the issue; nothing more runs for it until the maintainer says otherwise.
+    6. Before filing each child, the parent's type is checked. `file-children.py` (item 5) runs its own check through the kept `reclassify.py check-parent` until that skill's tools are ported. A child filed any other way is checked with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> reclassify check-parent <issue> --repo <repo> --setup <work-branch checkout>/.mintswarm/dogfood/project-setup.yaml --base <base commit>`, run as in step 5. On a non-zero exit of either check, file nothing more and stop the job for a human as in step 7: post the refusal and run `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> assign --repo <repo> <issue> needs_input`, run as in step 5, which assigns the issue's owner, with exit 1 handled as in step 7. Each implementation child is filed with one `component:<name>` label per name in its `components` list. A child with `existing` set is not filed: it gets no check-parent and no sub-issue link, and its blocked-by links are written on the issue `existing` names.
+
+12. **`msw-state`:** the session writes an issue's `msw-state` value, and its short title, with `tool field` (`.mintswarm/dogfood/README.md`, "Ported tools"), run through `runner-at-base.sh` with a bee token minted with `'{"issues":"write"}'` into `MSW_TOKEN` in the same shell:
+
+    ```
+    msw_token="$(bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
+      --permissions '{"issues":"write"}')" && MSW_TOKEN="$msw_token" \
+      bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh field --worktree . state set <value> \
+      --issue <issue> --base <base commit> --repo mintswarm/mintswarm
+    ```
+
+    `--base` is a full commit id; where an older base needs the work branch's config, as below, pass `--base "$(git rev-parse origin/<work branch>)"` after `git fetch origin <work branch>`. `field short-title set "<name>"` writes a short title the same way. The tool checks the value against `tracker.state.options` at the base, or a short title's shape, sets the issue status the value maps to when it is another and reads it back, and exits 2 on a refused argument, value or missing token before any request and 1 on any failure once requests started. Its contract is in `crates/runner/src/tool/field.rs`. The Python writes stay as the switch-back ([Scripts](#scripts)), and `get`, `short-title read`, `verdict` and `fields resolve` stay with `msw-state.py`.
+
+    Whenever the session writes a new Status line to an issue's Pipeline state artifact or updates its `<!-- mintswarm: state -->` comment, it runs `field state set <value>`, with the value the tables in [msw-state](#msw-state) map the state to. It does the same when a job stops for `needs_input` (step 7) or waits on external steps (step 8), both `escalated`, and runs `field state set none` when a job is dropped. Once a plan is approved, in the session or from the tracker (step 14), it posts the approval record of step 14 and sets `plan approved` before `implementing`; without that record on the issue, `watch-plan-approvals.py` reports the value as set by hand. It sets `queued` when it picks up an issue whose job it has not yet started, and `blocked` when that job waits on dependencies that are still open. It also runs `field state set` again with the current value after every assignment on the issue (steps 7, 8 and 9) and after opening the PR (step 2): GitHub sets Todo when an issue is assigned and In review when a PR is linked, and the re-run puts the mapped status back. `msw-state.py get <issue> --base <base commit>` shows the current value and status. An exit 1 that names `fields resolve` is handled as in [Field ids](#field-ids): reported to the operator, and the job goes on. A job whose base commit predates `tracker.state` or `tracker.state.options` in `.mintswarm/config.yaml` has no settings or no values there, and one whose `tracker.state.label` still holds `{value}` rather than `{option}` has settings `msw-state.py` rejects, so in each case `tool field`, `msw-state.py get`, `msw-state.py fields resolve` and `watch-plan-approvals.py` (step 14) would exit 2: for such a job, run `git fetch origin <work branch>` and pass `--base origin/<work branch>` to each instead, as a full commit id to `tool field`. The same holds for a job whose base commit predates the move of the stage settings into `pipeline.<stage>` blocks: such a base has no `pipeline.plan.approval`, so `plan-approval/floor.py`, `landing/floor.py`, both `decision.py` scripts, `tool new-packages` and the readiness check fail on it (exit 2, or `plan-approval-config` failing), naming `pipeline.plan.approval` as missing, and none of them reads the old paths. For such a job, too, run `git fetch origin <work branch>` and pass `--base origin/<work branch>` to each, which `tool new-packages` takes as a ref name and resolves without fetching; the floors then judge against the work branch's settings. In every case the work branch is the repository's `work_branch` in `.mintswarm/dogfood/project-setup.yaml`. The analysis save step in `.mintswarm/dogfood/plan-approval/README.md` ("Sizes") sets `msw-short-title` with `field short-title set`, so no separate session step writes it.
+13. **Approval in the session:** when the maintainer approves a PR in the session ("I approve PR #N"), land it with the keeper. Approvals given on GitHub keep working as before, and this step is not needed for them.
+    1. Post the approval steer on the PR as the keeper, with `mintswarm-server comment`, run as in step 5, with the PR's number as `--issue` and the body in `<file>`, without `--marker`. The body opens with exactly these three lines, `<sha>` being the PR's head commit when they approved it, followed by the time and the maintainer's words quoted:
+
+       ```
+       <!-- mintswarm: steer -->
+       <!-- mintswarm: steer approval -->
+       Approved head: <sha>
+       ```
+
+       `land.py` counts steers as `.mintswarm/dogfood/landing/collect-facts.py` counts one (any comment, inline review comment or submitted review by a person, or a keeper one with a line that is exactly `<!-- mintswarm: steer -->`), so any later steer, relayed or the maintainer's own on GitHub, a "Request changes" or comment review or an inline review comment included, withdraws the approval, and so does an earlier comment or inline review comment edited after it; an edited review body is not seen, since reviews have no edit time: post the approval steer again right before running `land.py`. It reads the check runs, check suites, statuses and steers again right before the merge. The three approval lines count only at the top of a comment by the keeper; a bee one never counts. The session writes the first line of every comment it posts itself and never starts one with agent or stage text, so no relayed output can open with these lines.
+    2. From the main checkout, run `git fetch origin`, then `land.py <number> --sha <sha> --base origin/<work branch> --issue <issue>`, or the `msw-land` skill. Exit 3 means merged with a fact not recorded: carry on as merged and report the line it printed. It reads `merge.apps` from `origin/<work branch>:.mintswarm/config.yaml` in the repository it runs in, so the fetch makes it the current work branch's rather than a stale local copy's. It refuses, merging nothing, unless every check holds (Scripts); on a refusal, report the printed reasons to the maintainer.
+    3. Then follow step 6, and step 8 when external steps are pending.
+    4. GitHub deletes the head branch after the merge (a repository setting, `CONTRIBUTING.md`). Only if it is still there, delete it as the bee, as a fallback: `bot-gh.sh api --method DELETE repos/{owner}/{repo}/git/refs/heads/mintswarm/<id>-<slug>`.
+14. **Plan approval from the tracker:** every polling interval, the session's monitor runs `watch-plan-approvals.py <issues> --base <base commit>` once for each distinct base commit among the jobs it watches, with the issues of the jobs on that base, so each issue is judged by its own owner and the `tracker.state` of its own job's base and a `/approve-plan` comment or a hand-set `plan approved` is picked up within one interval. A base that predates `tracker.state.options` makes the script exit 2, as step 12 says: run it for those issues with `--base origin/<work branch>` instead, after `git fetch origin <work branch>`. The watched issues are every open issue whose `msw-state` the session has set to a value other than `none`, so a command on an issue that is not awaiting approval, at any phase, is still answered with the reason. A command on an issue outside that set (one the session has never given a value, or has set to `none`) gets no answer until the control plane's webhook handler exists. A command is the first line of a comment that holds a `/` token alone, such as `/approve-plan` or `/help`, at the start of the line and outside `>` quotes (a quote's lazy continuation included), fenced blocks and indented code; the comment's other lines are a note. The script only reads the tracker, and records the `decision_taken` of each `approve` and `hand-set` line it prints, through the seam (`.mintswarm/dogfood/README.md`, "Running a ported tool"); a later poll records the same fact ids again. Exit 3 means its lines stand and a fact was not recorded: act on the lines as for exit 0, and report the failure. The session acts on each line it prints:
+    Every record and reply below, a set-back's reason included, is posted as the keeper, with `mintswarm-server comment`, run as in step 5. The +1 reaction is the keeper's too, with `keeper-gh.sh` until #570.
+    - `react #N comment ID`: add a +1 reaction to the comment, `keeper-gh.sh api repos/{owner}/{repo}/issues/comments/ID/reactions -f content=+1`, before acting on the lines that follow for it.
+    - `approve #N comment ID by LOGIN package PKG sha256 SHA` and `hand-set #N by LOGIN package PKG sha256 SHA`: run `msw-record-approval` with the comment's URL, or `--hand-set`. It posts the approval record `tool approval-record` prints, then records the maintainer decision in the shadow-record comment and in the plan's `decision` artifact, published again through `publish.sh` as the next `decision` round, never in the plan artifact: a `maintainer` object (`ruling`, `approver`, `time`, `agrees`, `record`) appended as the record's last key, written in Python's disk form (`json.dumps(.., indent=2, ensure_ascii=False)`). It then releases the issue, sets `plan approved` as step 12 defines the write, and implement starts.
+    - `refuse #N comment ID by LOGIN: REASON`: reply on the issue with a comment whose first line is `<!-- mintswarm: approve-plan ID -->`, giving the reason. Nothing is approved.
+    - `set-back #N by LOGIN: REASON`: run `field state set "awaiting approval"`, as step 12 defines the write, then post the reason on the issue. Nothing is approved.
+    - `help #N comment ID by LOGIN commands CONTEXT`: reply on the issue with a comment whose first line is `<!-- mintswarm: command-reply ID -->`, followed by the output of `watch-plan-approvals.py --commands CONTEXT`.
+    - `hint #N comment ID by LOGIN command /X suggest /Y commands CONTEXT`: the same reply, saying "did you mean `/Y`?" before the Commands section, or, when `/Y` is `none`, that `/X` is not a command. `/Y` is a command valid in CONTEXT, so it may be one without a `/`, such as `approve` for a decomposition or a design. Nothing else is done for the comment.
+
+    Every comment approval, of a plan, a design or a decomposition, a bare `approve` included, goes through `msw-record-approval`, in the control plane's order: `mintswarm-runner tool approval-record` checks every artefact in the package's binding list against its sha256 on the issue, the record it prints is posted as the keeper, then the next `decision` round is published. The tool renders the record with the control plane's own `record()` (`crates/rules/src/render/decision.rs`), so the two are byte for byte the same: the opening `<!-- mintswarm: <kind> approved -->` and steer markers, the answer marker `<!-- mintswarm: answer ID -->` when it answers a command, the `**<Kind> approved** by` line, the package and `- <Kind> sha256:` lines, the package's binding list repeated, and the note, which is the command's own. When a listed artefact has changed or is missing, the tool exits 1, the skill refuses `binding-mismatch` and nothing is posted; post a new package.
+
+    An approval the maintainer gives in the session is recorded the same way, by hand: after `git fetch origin <work branch>`, run `tool approval-record` through `runner-at-base.sh --head origin/<work branch>` with a bee token minted with `'{"issues":"read"}'` in `MSW_TOKEN`, without `--answer`, with the latest package comment's body in a file as `--package` and its URL as `--package-url`, `--ruling approved`, the maintainer as `--approver`, the time of their words as `--time` and `--note "Approved in the session (assessed BAND)."`. On exit 1 post nothing and post a new package. On exit 0 post its stdout as the keeper with `mintswarm-server comment`, run as in step 5, then publish the decision round, release the issue and set the state as for a tracker approval.
+
+    The `- <Kind> sha256:` line is what lets `land.py --glossary` take a plan or design record as a glossary PR's source (step 18). The answer marker is what marks a command as handled, so each command is reported once; the `command-reply` marker does the same for a help or a hint. Only the keeper's records and markers count; `watch-plan-approvals.py` also reads the `<!-- mintswarm: approve-plan ID -->` marker of earlier records and of its refusal replies. An approval given in the session also gets the approval record (without the answer marker) before `plan approved` is set.
+
+    Records, steers and answers the bee posted count only when created before the cut-over, 2026-12-01 (`BEE_CUTOVER` in `mintswarm-runner tool ancestor-decisions`, and in `ancestor-decisions.py` for `watch-plan-approvals.py`): as ancestor decisions (step 17), and in `watch-plan-approvals.py`, where the commands the bee answered and the `plan approved` records it posted before then stay handled. Elsewhere, in `land.py` and `collect-facts.py`, they no longer count.
+15. **Commits and merges:** the session makes its own commits on a job branch, including a stage's work that the permission classifier refused to commit, with `bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh commit --worktree . -m <msg> -- <paths>`, never with plain `git commit`. It concludes a merge of the work branch (`master` here) into a job branch the same way: it stages the conflict resolutions by name and runs the tool without `-m`, which keeps git's merge message. The tool runs the `pipeline.gates.format` formatters whose `paths` match a staged path, re-stages only the staged paths and commits them formatted; it refuses a partially staged or unmerged path and stops when a formatter fails, committing nothing. Any other file a formatter changed is put back and named on stderr. The commit's author and committer are the bot identity, from the bee's App config (`MSW_APP_CONFIG` or `~/.config/mintswarm/bee-app.json`); without that config the tool exits 2 and commits nothing.
+16. **Verdicts:** the session records each approval stage's band with `msw-state.py verdict set` (see [Verdicts](#verdicts)):
+    - the plan assessment: `verdict set <issue> plan <band> --base <base commit>`, after the plan-approval decision is recorded (`.mintswarm/dogfood/plan-approval/README.md`, step 10), and again after a re-assessment;
+    - the decomposition assessment: `verdict set <issue> decomp <band> --base <base commit>`, as step 11, item 4 says;
+    - the landing decision: `verdict set <PR> pr <band> --base <base commit>`, after the landing decision is recorded (`.mintswarm/dogfood/landing/README.md`, "Record the verdict").
+
+    The band is the band of the usable judgement in the decision record (`plan-approval/decision.py` or `landing/decision.py`), or, for the decomposition assessment, the `envelope.band` that `runner-at-base.sh frontmatter show <assessment path>` prints; an unusable judgement, an assessment frontmatter that `show` refuses and one without an envelope write nothing. A job whose base commit predates the verdict blocks, or whose verdict labels still hold `{value}` rather than `{option}`, gets exit 2 for `plan` and `decomp`: as in step 12, run `git fetch origin <work branch>` and pass `--base origin/<work branch>` instead. An exit 1 that names `fields resolve` is reported to the operator, who does the step in [Field ids](#field-ids); the job goes on.
+
+17. **Ancestor decisions:** right before it dispatches each analyse, plan, assess, implement, review and landing stage, the session runs `tool ancestor-decisions fetch` then `tool ancestor-decisions assemble` with the job's worktree as the working directory, so each stage sees the decisions on the issue's ancestors as they stand. After `git fetch origin <work branch>`, both run through the work-branch checkout's runner-at-base.sh with `--head origin/<work branch>`, so the binary is built at the work branch's tip, as the gates stage builds it: a job cut before the tool landed still has the tool.
+
+    ```
+    MSW_TOKEN="$(<work-branch checkout>/.mintswarm/dogfood/github/mint-token.sh token '{"issues":"read","metadata":"read"}')" \
+      bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> \
+      ancestor-decisions --worktree . fetch --repo <repo> --issue <issue>
+    bash <work-branch checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> \
+      ancestor-decisions --worktree . assemble --responses .mintswarm/job/ancestors/responses --issue <issue> --base <base commit>
+    ```
+
+    A non-zero exit stops the job until the cause is fixed. No decision is ever copied into a child issue or into a job input by hand: the ancestor is the single source.
+
+18. **Glossary changes:** glossary changes reach `master` only as glossary PRs, never inside a code PR. The session proposes one in two cases, and the keeper lands it with no approval steer, since its source is the approval:
+    - after a design approval or a plan approval whose approved artefact, the design document or the plan, has glossary changes under the `glossary` key of its frontmatter (`.mintswarm/stages/fragments/glossary.md`, "Glossary changes"): the changes come from that artefact, with `--changes-from`, and the source is the keeper's approval record of it (step 14), whose `- Plan sha256:` or `- Design sha256:` line names the approved artefact, or the maintainer's approving comment on the issue, such as the `/approve-plan` comment or the design `approve` comment. An approval given in the session has only the keeper's record;
+    - when the maintainer decides a glossary change in a comment: the changes come from a changes file the session writes, with `--changes`, and the source is that comment.
+
+    The source is a comment by a person with admin or maintain permission on the repository, which `land.py --glossary` verifies with GitHub, or a keeper `plan approved` or `design approved` record with its digest line, created before the PR.
+    1. For an approved artefact, use the saved file whose sha256 is the one the approval cited, such as the job's `.mintswarm/job/outputs/plan.md` or `design.md`, by its absolute path; check the sha256 first, and propose nothing from a file that does not match. For a decision in a comment, write a changes file: `terms:`, the entries to add or to replace (matched by term, ignoring case), and `remove:`, the terms to delete.
+
+       ```yaml
+       terms:
+         - term: "keeper"
+           definition: "…"
+           kind: "project"
+       remove: ["steward"]
+       ```
+
+    2. From the main checkout, after `git fetch origin`, mint a bee token into `MSW_TOKEN` and run the tool, in the same shell:
+
+       ```
+       msw_token="$(bash .mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo mintswarm/mintswarm \
+         --permissions '{"contents":"write","pull_requests":"write","issues":"write"}')" && MSW_TOKEN="$msw_token" \
+         mintswarm-runner tool glossary --worktree . propose --changes-from <the approved artefact file> --base "$(git rev-parse origin/master)" \
+         --into master --branch mintswarm-glossary/<slug> --repo mintswarm/mintswarm --source <URL of the approval record or the approving comment>
+       ```
+
+       For a decision in a comment, pass `--changes <file>` in place of `--changes-from`, and the comment's URL as `--source`. With `--changes-from` the tool reads the artefact's frontmatter first, through the frontmatter reader: when the `glossary` key's `terms` and `remove` are both empty, the tool prints that there is nothing to propose and exits 0 with nothing committed or pushed, and the step ends there; a frontmatter the reader refuses, a kind that carries no `glossary` key, or a document without the key exits 2 naming the problem. It applies the changes to `.mintswarm/glossary.yaml` at the base, checks the result, commits it as the bee without touching the working tree, pushes the branch and opens a ready PR labelled `mintswarm:glossary`, printing its URL. The branch, which only the bee can write, is what qualifies the PR for this workflow; the label only lets people tell it apart. A result that fails the glossary checks prints the problems and exits 1 with nothing committed. Both workflows run on every PR, and each bails out on the other kind: `glossary` in its first step, `gates` in the gate list it builds. On this PR the `gates` workflow runs no gate: its `gates-matrix` lists one entry, `no gates: glossary PR`, whose job runs no step and succeeds. The `glossary` workflow (`.github/workflows/glossary.yml`) checks it instead: its one check, `glossary`, fails when the change touches anything but `.mintswarm/glossary.yaml`, or touches nothing, or when `mintswarm-glossary check` finds problems in the glossary.
+    3. Once the PR's checks are green, run `land.py <number> --sha <head> --base origin/master --glossary`, with no approval steer. A comment or review by a person on the PR takes it out of this workflow: `land.py --glossary` then refuses it, and it lands as in step 13.
+
+19. **Facts:** the session records the facts no script records, each through `runner-at-base.sh --head origin/<work branch>`, the way `msw_fact` in `.claude/skills/msw-new-job/common.sh` runs them, and reports a failure without stopping the job (`docs/architecture/metrics.md`, "Who records what"):
+    - at each dispatch, `tool fact append` of a `stage_run_started` with the agent's id as the run id, and, when the agent returns, `tool fact --worktree <job worktree> end --run <agent id> --outcome <name>.result.json`, which `msw_fact` does not run;
+    - `confidence_scored` from each judge's result;
+    - `tool fact request --kind question_round --where session|github` when it asks a question round, which records the `decision_requested` and the `wait_started` it opens, and `tool fact decision --kind question_round --verdict answered` on the answer, which records the `decision_taken` and the `human` `wait` span from the question round to the answer;
+    - any other decision given in the session, plan, design, decomposition and landing approvals and `round_cap` answers (`continue` or `accept`), with `tool fact decision`, before acting on it;
+    - an `intervention` when it relays a steer, overrules an assumption or relays a human review, and `picked_up` at an item's first dispatch;
+    - `regression_linked` at triage;
+    - the root of a `Refs` issue, with `tool fact --worktree . root --outcome merged`, when it closes after its external steps (step 8).
+
+    A design approval package and the decomposition package of step 11, item 4, are followed by the `msw-package-request` skill with the package's URL; the skills of steps 4, 13 and 14 record their own facts. A dispatch the session did not record leaves its decision on a placeholder run, `unrecorded-<stage>`, with the gap `run_unrecorded`.
+
+20. **Tracker corpus:** right before it dispatches each analyse, design, plan and decompose stage, each review of their artefacts, and assess and assess-decomposition, the session syncs the tracker corpus and writes the job's tracker seed, so the stage reads the seed and searches with `tool tracker` (`.mintswarm/stages/fragments/tracker.md`, `.mintswarm/stages/fragments/tracker-review.md`, `docs/architecture/tracker-corpus.md`).
+    - **The corpus directory:** `build/corpus/` of the main checkout is the session's corpus directory, and the work directory, `--work-dir`, of every runner call that reads the corpus: it holds `runner.yaml`, which sets `embedding_model_dir: models/bge-small-en-v1.5`, the model files and the corpus files. The session sets it up once, writing `runner.yaml` and fetching the model with `cargo xtask model-fetch --pins crates/runner/tests/fixtures/bge-small-en-v1.5.tsv --dir build/corpus`; the first sync then fills the corpus. It is never `join`ed. There is one per checkout, the corpus of the project that checkout belongs to, and it never serves two project setups: a session that dogfoods a second project syncs into that project's checkout's own `build/corpus/`.
+    - **Sync:** from the main checkout, after `git fetch origin <work branch>`, with a bee token minted for reads only, the way every session mint goes (`mintswarm-server token` through `runner-at-base.sh --server`, captured into `msw_token` and chained with `&&`), run `corpus sync` through runner-at-base.sh with `--head origin/<work branch>` and `--work-dir build/corpus`. Syncing just before dispatch is what keeps the seed and the searches fresh.
+    - **Review and assessment inputs:** before a review or an assessment is seeded, the session gives it the judged stage's tracker work, the seed first and then the log:
+      - it copies the judged stage's seed, `.mintswarm/job/inputs/tracker.md` of that stage's worktree, to the judge's `.mintswarm/job/inputs/tracker-seed.md`;
+      - it copies the judged stage's served-results log for the round whose artefact is judged, `.mintswarm/job/records/tracker-<stage>-r<round>.jsonl` of that stage's worktree, to the judge's `.mintswarm/job/inputs/tracker-calls.jsonl`;
+      - the copy comes before the judge's own seed, because that seed rewrites `.mintswarm/job/inputs/tracker.md`;
+      - nothing is copied when the judged stage had no seed or no log, and the judge then judges without them, as its stage says.
+
+      The seed then runs with `--stage assess` or `--stage assess-decomposition`, or the review stage's own name.
+    - **Seed:** with the job's worktree as the working directory, run `corpus --worktree . seed` for the issue, with the main checkout's `build/corpus` as the helper's `--work-dir` and the stage and round being dispatched. It writes `.mintswarm/job/inputs/tracker.md` and `.mintswarm/job/inputs/attempt.json`, which names the stage and round that `tool tracker` logs its calls under.
+
+    ```
+    cd <main checkout> && \
+      msw_token="$(bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role bee --repo <repo> \
+      --permissions '{"issues":"read","pull_requests":"read","metadata":"read"}')" && MSW_TOKEN="$msw_token" \
+      bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> --work-dir build/corpus \
+      corpus sync --project-setup .mintswarm/dogfood/project-setup.yaml
+    cd <job worktree> && \
+      bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> --work-dir <main checkout>/build/corpus \
+      corpus --worktree . seed --issue <issue> --stage <stage> --round <round>
+    ```
+
+    A non-zero exit of either stops the dispatch until the cause is fixed.
+    - **Dispatch:** each dispatch names the stage's tracker command as a prefix to put `search` or `view` after, the binary the seed ran, built at `origin/<work branch>`, with the corpus as its work directory and the job's worktree as its `--worktree`:
+
+    ```
+    <job worktree>/build/runner-at-base/<origin/work branch sha>/mintswarm-runner --work-dir <main checkout>/build/corpus tool tracker --worktree <job worktree>
+    ```
+
+    Each call it serves is logged under that worktree's `.mintswarm/job/records/`, for the stage and round `attempt.json` names.
+    - **Session searches:** the orchestration session searches the corpus itself with `tool tracker search`, from the main checkout with `--work-dir build/corpus` and without `--worktree`, so its calls are served the same and logged nowhere, before it files, groups or orders work.
+    - **Sandbox fallback:** when the stage sandbox refuses reads of `build/corpus/`, the session copies the corpus into the job's worktree before dispatch, after the sync and with no writer running: `corpus.sqlite`, with its `corpus.sqlite-wal` when there is one, and `runner.yaml` go into `.mintswarm/job/corpus/`, and the model files are hard-linked into `.mintswarm/job/corpus/models/bge-small-en-v1.5/`. It then runs seed with `--work-dir .mintswarm/job/corpus`, naming the copy, and the dispatch names `<job worktree>/.mintswarm/job/corpus` as the tracker command's `--work-dir`. Once the stage's run ends, the session removes `.mintswarm/job/corpus/`, so the copy never reaches the job archive; the `tool tracker` log is under `records/` and stays, and the next dispatch copies and seeds afresh. If the sandbox also refuses to run the runner binary the dispatch names, this fallback does not cover it, and the session reports that rather than dispatching.
+    - **Archive:** every `tool tracker` call of a stage is logged under `.mintswarm/job/records/` of the job's worktree, and that log is kept with the job. For a merged job, `.claude/skills/msw-land/finish.sh` archives `.mintswarm/job/`, `records/` included, to `build/job-archive/<issue>/` of the main checkout. For a job that ends without a PR, such as a design or plan issue that is decomposed, the session copies `.mintswarm/job/` to `build/job-archive/<issue>/` of the main checkout itself before it removes the worktree.
+    - **Relation write:** after a design, plan or decomposition approval (step 14), the session records the approved artefact's related list as tracker links by running `tool related write` as the keeper, design §14 step 5 of #848. After `git fetch origin <work branch>`, with a keeper token minted with issues write and metadata read in `MSW_TOKEN`, it runs the tool through runner-at-base.sh from the main checkout, naming the approved artefact, the repository, the approved issue, the project setup file and the job's base commit as `--config-commit`. It writes `depends_on` rows as blocked-by links on the issue, `blocks` rows as blocked-by links on the other issue, and a decomposition's parentless `existing` children as sub-issues of the issue; it reads every link first, writes only the missing ones, never reparents an issue and never writes to a source tracker, and records one `link_changed` per link it adds. A second run writes nothing. The links of a decomposition's filed children, from their `depends_on` and `external_waits`, stay with the child filing step.
+
+    ```
+    cd <main checkout> && \
+      msw_token="$(bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> token --role keeper --repo <repo> \
+      --permissions '{"issues":"write","metadata":"read"}')" && MSW_TOKEN="$msw_token" \
+      bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --head origin/<work branch> \
+      related --worktree . write --artefact <approved artefact> --repo <repo> --issue <issue> \
+      --project-setup .mintswarm/dogfood/project-setup.yaml --config-commit <base commit>
+    ```
+
+    A non-zero exit is reported to the maintainer with the tool's `related: ` line; the links written before a failure stand, and a re-run after the cause is fixed writes only what is still missing.
+
+A full URL is the `https://github.com/…` URL GitHub returned for the artifact or comment (its `html_url`), never `#N` or a relative link. `<base commit>` is the job's base commit, the one plan approval reads the config at; without `--base`, `assign` reads the local `origin/<work branch>`, which the session does not fetch. `release` removes every assignment the bot made on the item, whatever its reason, and leaves those a person made.
+
+Each Bash call in the session is a fresh shell, so the scripts mint a token per call; that stays far inside the rate limits below.
+
+## External contributions
+
+An external pull request is one whose head branch lives in a fork and which targets the work branch, whoever opened it (#1418, decision 10). Nothing else runs on it until everyone it names has signed the CLA. Until the plane runs the CLA pipelines itself (#1441), the session runs them from the watch log, from the main checkout, after `git fetch origin <work branch>`, and keeps each PR's files under the main checkout's `build/cla/<PR>/`.
+
+| Event | Action | Pipeline |
+| --- | --- | --- |
+| `pull_request` | `opened`, `reopened` or `synchronize` | `cla` |
+| `pull_request` | `edited`, with `changes.body` | `cla_on_edit` |
+| `issue_comment` on an open external PR | `created` | `cla_on_comment` |
+| `issue_comment` on an open external PR | `edited` | `cla_on_comment` |
+
+**`cla`** removes the `cla-signed` label, marks the `mintswarm/cla` check run in progress, then runs the CLA round:
+
+```
+bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> label remove --repo <repo> <PR> cla-signed
+bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch> check-run --repo <repo> <PR> \
+  --name mintswarm/cla --state in_progress --summary-file build/cla/<PR>/in-progress.md
+```
+
+The summary file holds one line, such as `Checking the CLA signatures.`
+
+**`cla_on_edit`** and **`cla_on_comment`** run the CLA round only.
+
+**The CLA round** (`cla_round`). Below, `server` stands for `bash <main checkout>/.mintswarm/dogfood/runner-at-base.sh --server --head origin/<work branch>`, `runner` for the same helper without `--server`, and `D` for `build/cla/<PR>`. The `cla` subcommands read the plane's database through `--config <plane settings>`, `mintswarm.yaml` in the current directory when it is left out.
+
+1. Read the PR: `server pr snapshot --repo <repo> <PR> > D/snapshot.json`.
+2. Read the recorded rows: `server cla rows --repo <repo> <PR> signatures > D/signatures.json` and `server cla rows --repo <repo> <PR> commits > D/commits.json`.
+3. Check: `runner cla --worktree . check --base "$(git rev-parse origin/<work branch>)" --pr D/snapshot.json --signatures D/signatures.json --commits D/commits.json > D/check.json`.
+4. Record: `server cla record --repo <repo> <PR> --from D/check.json > D/record.json`.
+5. **`post_cla_evidence`**, when `record.json`'s `signatures` is not empty:
+   1. `runner template render --definitions .mintswarm --template pipelines/templates/cla-evidence.md --with pr=D/snapshot.json --path pr=pull_request --with signatures=D/record.json --strict > D/evidence.md`;
+   2. `server comment --repo <repo> --issue <PR> --body-file D/evidence.md --external`, which prints the comment's URL;
+   3. `server cla mark-evidence --repo <repo> --from D/record.json --url <that URL>`.
+6. **`post_cla_state`**:
+   1. render `cla-signed.md` when `check.json`'s `cla_status.complete` is true, and `cla-request.md` otherwise: `runner template render --definitions .mintswarm --template pipelines/templates/<template> --with pr=D/snapshot.json --path pr=pull_request --with status=D/check.json --path status=cla_status --strict > D/state.md`;
+   2. `server comment --repo <repo> --issue <PR> --body-file D/state.md --key cla --external`, which edits the keeper's earlier `cla` comment in place;
+   3. `server check-run --repo <repo> <PR> --name mintswarm/cla --state success --summary-file D/state.md` when complete, and `--state action_required` otherwise.
+7. The labels: when complete, `server label remove --repo <repo> <PR> cla-pending`, then `server label add --repo <repo> <PR> cla-signed`; otherwise `server label remove --repo <repo> <PR> cla-signed`, then `server label add --repo <repo> <PR> cla-pending`.
+
+- **Order.** The steps follow design §10's `cla`, `cla_round`, `post_cla_state` and `post_cla_evidence`, with one departure: the check runs once, before `cla record`, because `record` reads the check's output, and that output's `cla_status` already counts the signatures it found.
+- **Samples.** The templates' sample data sit beside them, as `pipelines/templates/cla-*.example.json`, in the data shapes themselves, so a render over a sample needs no `--path`; a real snapshot or check output does.
+- **Exits.** A step that exits non-zero ends the round, and the session reports its line. The next event runs a full round again. A `comment` that exits 1 with a line saying the comment was posted is not posted again (`crates/server/README.md`).
+- **The check run.** The keeper installation accepted `checks` write on 2026-12-07, so the round always sets `mintswarm/cla`. It is not required by the ruleset.
+- **Rerun.** Removing `cla-signed`, or adding it by hand, makes the next CLA round (a push, a description edit or a comment) set the label again as the keeper, and the keeper's `labeled` event starts the external_pr path (#1440), which reruns its triage and review.
+
+## msw-state
+
+Every open `mintswarm` issue the session works on carries one `msw-state` value, its coarse phase in the pipeline, so issues can be filtered by where they are. The session sets it with `tool field state set` (Session procedure, step 12), and the value changes only when the phase changes.
+
+`tracker.state.source` in `.mintswarm/config.yaml` chooses where the value lives:
+
+- `field`: the organisation-level single-select issue field `msw-state`, whose options are the names in `tracker.state.options`, matched by exact name, not by position. An organisation admin defines it once (it needs `admin:org`, which the bot does not have and does not get); the bot only sets values on issues. The field must hold every value in `tracker.state.options`, `plan approved` included: when a value is added there, an organisation admin adds its option to the field, an external step of the change that adds it, and until then `tool field state set` with that value exits 1, since GitHub does not report the value back. The config names the field (`field`, read in this mode only); `tool field` resolves its id (see [Field ids](#field-ids)) and sets the option by name.
+- `labels`, where issue fields are unavailable (a personal account, or the feature off): one `msw-state:<value>` label (`tracker.state.label`), for example `msw-state:implementing`; `field` may be left out. Label names are compared case-insensitively, as GitHub compares them. `tool field state set` adds the target label, then removes the role's other labels, leaving every other label alone, so every issue it has touched carries exactly one; an issue it has never touched carries none, which reads as `none`. A label it creates gets GitHub's default colour and no description. `msw-state.py set`, the switch-back, creates a missing label with its own colour and description and swaps the old one for the new in a single `PUT` of the issue's labels.
+
+### Values
+
+The values, what each one means and the issue status each one sets are `tracker.state.options` in `.mintswarm/config.yaml`, in lifecycle order, one entry per value with its meaning as a comment. `msw-state.py` reads them at `--base` and refuses any other value. `none`, `queued`, `blocked`, `planning`, `awaiting approval`, `plan approved`, `awaiting merge` and `done` must be listed, since the session sets them itself.
+
+### Runner states
+
+Each fine state of the runner ([#152](https://github.com/mintswarm/mintswarm/issues/152) design, §6) maps to one value.
+
+| Runner state | msw-state |
+| --- | --- |
+| `queued`, with the blocked flag | `blocked` |
+| `queued`, without it | `queued` |
+| `preparing`, `analysing` | `analysing` |
+| `designing` | `designing` |
+| `reclassifying`, `decomposing`, `filing_children`, `planning`, `plan_floor`, `assessing`, `deciding` | `planning` |
+| `awaiting_design_approval`, `awaiting_decomposition_approval`, `awaiting_plan_approval` | `awaiting approval` |
+| `awaiting_children` | `implementing` |
+| `implementing`, `committing`, `gating`, `summarising_gates`, `pushing` | `implementing` |
+| `reviewing`, `addressing`, `landing_floor`, `landing_judging`, `landing_deciding` | `in review` |
+| `ready`, `merging`, `releasing` | `awaiting merge` |
+| `awaiting_input`, `awaiting_external_steps`, `escalated` | `escalated` |
+| `done` | `done` |
+| `rejected`, `cancelled` | `none` |
+| `paused` | the value of the state it pauses |
+
+### Pipeline states
+
+Each Status wording the session writes to the Pipeline state artifact or the `<!-- mintswarm: state -->` comment maps to one value.
+
+| Pipeline state | msw-state |
+| --- | --- |
+| Analysing | `analysing` |
+| Planning | `planning` |
+| Decomposing (re-classified as plan) | `planning` |
+| Awaiting plan approval, or awaiting approval for a decomposition or a design | `awaiting approval` |
+| Plan approved (from the tracker or the session) | `plan approved` |
+| Implementing | `implementing` |
+| Reviewing, round N (PR #M) | `in review` |
+| Awaiting approval, PR #N | `awaiting merge` |
+| Decomposed into #a, #b, … (tracked through its children) | `implementing` |
+| Done (merged and closed) | `done` |
+| Stopped for `needs_input` (Session procedure, step 7) | `escalated` |
+| Waiting on external steps after the merge (Session procedure, step 8) | `escalated` |
+
+### Issue status
+
+With `tracker.state.status: issue_status`, `tool field state set` also sets GitHub's issue status from the value, whatever the source: the `status` of the value's entry in `tracker.state.options`. A value without `status`, such as `none`, leaves the issue status alone. The status names are resolved to ids through the repository's `planningStatuses`; a repository without one of the configured names makes the write exit 1 until `tracker.state.status` is `off`. `tool field` reads the status on every run, even when the value was already current, so a rerun repairs a status GitHub moved; it sets the status only when it is another, and then reads it back.
+
+GitHub's own automations move statuses too: assigning someone sets Todo, and linking a PR sets In review. `set` therefore compares and repairs the status even when the value is already current, and the session runs it after each of its assignments and after opening the PR. An assignment made by a person is repaired only at the next `set`.
+
+### Field ids
+
+Configuration names issue fields and never holds their ids: an id belongs to an account, and a field that is deleted and created again gets a new one. `tool field` and `msw-state.py` resolve the id from the name when they write, in this order:
+
+1. the issue's own value for the field, from `issues/N/issue-field-values`, whose `issue_field_id` is authoritative;
+2. the per-account cache, `~/.config/mintswarm/issue-fields.json` (or `MSW_FIELD_CACHE`), outside the repository, keyed by the repository owner's login and then by field name; only `msw-state.py` writes it, and `tool field` only reads it, matching the owner of `--repo` in any case;
+3. the organisation's fields, `orgs/{owner}/issue-fields`, which the bot normally cannot read, because it lacks `read:org`.
+
+When none yields an id, the write exits 1 and writes nothing; `tool field` names `fields resolve`. The operator step, once for each account and again after a field is recreated: set each field (`msw-state`, `msw-plan`, `msw-decomp`, `msw-short-title`) to any option or, for a text field, any value on one issue in GitHub, then run `msw-state.py fields resolve <issue> --base <base commit>` (with `--base origin/<work branch>`, after `git fetch origin <work branch>`, when the base commit predates `tracker.state.options`, as Session procedure step 12 says), which learns the ids from that issue into the cache and prints one line per field, `unresolved` for a field it could not find. An issue that already holds a field resolves it on first contact. This holds for every write, `tool field` and `msw-state.py verdict set` alike: an exit 1 that names `fields resolve` is reported to the operator, who does this step; the job goes on, and the session runs the write again once the step is done.
+
+`tool field` resolves the id once more in a fresh pass when GitHub rejects a write, or shows the field under another id, skipping the id that failed, repeats its check before the write and retries once; when no other id is found, or the retry is rejected too, it exits 1 naming both causes: an option the field lacks, which an organisation admin adds, and a recreated field, which `fields resolve` fixes. In `msw-state.py`, a cached id is resolved again when GitHub refuses a write over the id (HTTP 422 or 404): the entry is dropped and the organisation's fields are read, and when that is refused too, `set` exits 1 naming the operator step. Any other failure, such as a 5xx or a rate limit, exits 1 and keeps the cache. When GitHub's answer lists the written id under another name, the field was renamed: the entry is dropped and `set` exits 1; rename the field back or change `field` in the config. The control plane will later own this mapping per account and send it to runners.
+
+## Verdicts
+
+The approval stages' bands are recorded on the tracker, so issues and PRs can be filtered by verdict (Session procedure, step 16). The values are the five band identifiers, `blocked`, `uncertain`, `needs-review`, `likely-safe` and `safe`.
+
+- **Plan and decomposition**, on the issue: `tracker.plan_verdict` and `tracker.decomp_verdict` choose the source, as `tracker.state` does. In `field` mode the value is the organisation single-select issue field `msw-plan` or `msw-decomp`, whose options must be named exactly as the band identifiers, in band order; otherwise `verdict set` exits 1, since GitHub does not report the value back. In `labels` mode it is exactly one `msw-plan:<band>` or `msw-decomp:<band>` label, swapped in one `PUT`. The blocks have `source`, `field` and `label`, and no `status`: a verdict never touches the issue status.
+- **PR**, from the landing decision: PRs have no issue fields, so the verdict is always exactly one `msw-verdict:<band>` label, from a fixed template that is not configured. `msw-state.py` creates a missing verdict label on first use, colour `ededed`, description `mintswarm verdict`.
+
+A re-assessment replaces the value; the same band again writes nothing.
+
+## Short titles
+
+Every work item has a short name of two or three words, for displays with little room, such as dependency graph nodes and status boards. `tracker.short_title` chooses where it is kept, as `tracker.state` does, with `source`, `field` and `label` and no `status`:
+
+- `field`: the organisation free-text issue field `msw-short-title`, defined once by an organisation admin, as for `msw-state`;
+- `labels`: one `msw-short-title:<name>` label; GitHub compares label names case-insensitively, so the first label created keeps its case.
+
+The analyse stage proposes the name under `short_title` in its frontmatter, in natural case, and the analysis save step ("Sizes" in `.mintswarm/dogfood/plan-approval/README.md`) runs `short-title read` before publishing and `tool field short-title set` straight after. The write happens only when the field is absent or blank, or no matching label exists, so a name a person set, the literal `none` included, is never overwritten.
+
+Field values are untrusted text, and items analysed before the field existed have none, so every display shows the name through one rule, which keeps the case of the words it is given:
+
+- **Sanitising:** each character other than ASCII letters, digits, space and `- . / &` becomes a space, runs of spaces collapse, and the result is cut to 24 characters.
+- **Fallback:** when that leaves nothing, the name comes from the title: a Conventional Commits prefix such as `feat(core):` or `fix!:` is dropped, filler words are dropped, and the first three words are kept, fewer when they exceed 24 characters, or `Untitled` when no word is left. "feat(core): Bootstrap crates/core, crates/server and crates/keeper" gives `Bootstrap crates core`.
+
+`msw-state.py` is the only home of the rule: every display calls `short-title get ISSUE` or, offline, `short-title name --title TITLE --value VALUE`, rather than reimplementing it.
+
+## Pitfalls
+
+- **Never push to `origin` or any SSH remote.** In this repository `origin` is `git@github.com:mintswarm/mintswarm.git`. A push to it authenticates with the maintainer's SSH key, so GitHub records the push as the maintainer's, whatever the commits say. `tool push` always pushes to the HTTPS URL and never through a named remote.
+- **Never put a token in a remote URL** (`https://x-access-token:…@github.com/…`): it ends up in `.git/config` and the transcript.
+- **Never run `gh` without `GH_TOKEN`**, that is, never plain `gh`: it falls back to the maintainer's stored login. Use `bot-gh.sh`.
+- **Never let `gh pr create` push the branch:** it may push through `origin`. Push with `tool push`, open the PR with `mintswarm-runner tool pr open` (step 2).
+- **Never print a token or the key:** no bare run of either minter, `mintswarm-server token` or `mint-token.sh` in either mode (`token` or `jwt`): capture the output into a variable or send it to `/dev/null`; no `key-store.sh get "$(jq -r .keychain_service ~/.config/mintswarm/bee-app.json)" …` (it refuses a terminal, but not a pipe into `cat`, and the session's output is a pipe), no `set -x`, no `curl -v`, no `GIT_TRACE_REDACT=0`, no `GIT_CURL_VERBOSE`. The session transcript is kept on disk.
+- **Never store a token** in a git or `gh` credential store; `tool push` uses an inline helper, which answers only for `https://github.com`, and `GIT_CONFIG_GLOBAL=/dev/null`, so `osxkeychain`, `libsecret` and `store` never see it. To check after a push: on macOS `security find-internet-password -s github.com -a x-access-token` finds nothing; on Linux with `git-credential-libsecret`, `secret-tool search protocol https server github.com user x-access-token` finds nothing; and `~/.git-credentials` has no `x-access-token` line.
+- **Do not set `url.*`, `credential.*`, `http.*` or `remote.<URL>.*` in the repository's git config;** `tool push` refuses to push while they are set. A remote section named after a URL, such as `remote.https://github.com/mintswarm/mintswarm.git.pushurl`, applies to a push to that URL and would redirect it. Independently, `tool push` lets git use only the https transport, so no redirect can reach ssh and the maintainer's key, its credential helper gives the token only to `github.com`, and it runs no hooks, so none sees the token. `GIT_CONFIG`, `GIT_SSL_NO_VERIFY`, `GIT_SSL_CAINFO` and `GIT_SSL_CAPATH` are removed from git's environment.
+- **Do not count on `~/.curlrc`:** `mint-token.sh` and `store-credentials.sh` run `curl -q`, so a curlrc with `--trace` or `-v` cannot record the JWT, the token or the private key. `GIT_AUTHOR_*` or `GIT_COMMITTER_*` in the environment override the bot identity; `tool push` refuses the resulting commits.
+- **The manifest code reaches `curl` only on stdin** (`-K -`), never in argv, a file or the output; `manifest-listener.py` logs no request, so the code is not in the transcript either. It still stays in the browser's history: it works once and expires within an hour, so this matters only when `create` did not convert it.
+- **Do not rely on the token's length;** it varies (390 characters has been seen). Only the `ghs_` prefix is checked.
+- **`@me` and `gh pr status` do not work** with an installation token (`GET /user` is 403). Name logins explicitly.
+
+## Limits
+
+- GitHub's secondary rate limits for content-creating requests: 80 per minute and 500 per hour.
+- An installation token lasts one hour and reaches only `mintswarm/mintswarm`.
+
+## Linux check
+
+```
+.mintswarm/dogfood/github/linux-check.sh
+```
+
+Builds a Debian image from `linux/Dockerfile` (`debian:trixie-slim` unless `MSW_LINUX_BASE` is set; the build needs the network) and prints the base image's digest, the commit and, from inside the container, the package versions. It then streams the tracked files under `.mintswarm/` into a container and runs `linux/check.sh` as root:
+
+- **A:** the whole `selftest.sh` as a non-root user.
+- **B:** `secret-service` against GNOME Keyring in a D-Bus session: selection, a byte-exact round trip, `rotate` then `mint-token.sh jwt`; without the bus `get` fails. Then the keyring daemon is restarted without unlocking, so the login collection loads locked, which is confirmed over D-Bus (`Locked` is true; a bounded `secret-tool lock` is the fallback). `get` of the stored key must fail within 20 seconds, however the prompt behaves, with nothing falling back to the file; a `note` line records the error. Restarted unlocked, `get` must return the key again, which shows the failure came from the lock. When no locked collection can be reached, the step says `skip` with the reason.
+- **C:** `pass` with a throwaway gpg key: round trip, `rotate` then `jwt`.
+- **D:** the file store: modes, the warning, refusing a symlink, a wide mode and a file owned by another user; `rotate` then `jwt`.
+- **E:** `systemd-creds` as root with the host key, which is then moved aside to show that `get` fails, so the null key was not used.
+- **F:** no key line in any `execve` argv traced with `strace` during B to E, every `TMPDIR` empty, and no key line in any file under `/home`, `/root`, `/tmp`, `/run`, `/dev/shm` or `/var` except the file store's own.
+
+It prints one `ok`, `FAIL` or `skip` line per check and the totals, and exits with the container's status. `linux/check.sh` runs only in a container with the marker `/etc/mintswarm-linux-check`, which only `linux/Dockerfile` writes, and its per-user steps only as that image's `msw` user, so it never touches the keyring or files of a toolbox or distrobox that shares the host's home. The container runs with `--network none` and gets no volume, no variable, no socket and no SSH agent from the host, so the Keychain, `~/.config/mintswarm`, `~/.gnupg` and `~/.password-store` never reach it; every key it uses is generated inside it. `yq` in the image is a stand-in (`linux/yq`, on PyYAML) that accepts only `yq -o=json . FILE`, the form `msw-state.py` and its re-classification stand-in (with `FILE` `/dev/stdin`) and `project-setup.py` (with `FILE` its `project-setup.yaml`) use. The container holds no git repository and no `crates/`, so `selftest.sh` prints `skip` there for its grep against hard-coded branch names and for the shared `project-setup.json` cases; it has no `mintswarm-runner` either, so it prints `skip` for the re-classification `split` cases and the `msw-state.py short-title read` and `set` cases too. It is a recorded manual check, not a gate: run it after changing `key-store.sh` and post its output on the issue or PR. The items listed under "What has been verified where" still need a real Linux host.
+
+## Not covered
+
+- Verified (signed) commits: bot commits are unsigned; squash merges are signed by GitHub.
+- The rulesets on the work branch (`master` here), on `mintswarm/*` (#18) and on `mintswarm-glossary/*` (`mintswarm-glossary-branches`): all three exist on GitHub and are not managed by these scripts. The memory store's two rulesets, `mintswarm-memory-store` on `mintswarm-memories` and `mintswarm-memory-change-branches` on `mintswarm-memory-change/*`, are created by `mintswarm-server project setup memories`, not by these scripts. Creating the keeper, installing it and adding it to the bypass list of the ruleset on the work branch are the maintainer's steps ([Keeper](#keeper)).

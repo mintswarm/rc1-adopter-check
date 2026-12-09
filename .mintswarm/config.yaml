@@ -1,0 +1,6 @@
+# A minimal mintswarm repository config for the rc.1 adopter check: one trivial gate.
+pipeline:
+  gates:
+    run:
+      - name: trivial
+        command: "true"

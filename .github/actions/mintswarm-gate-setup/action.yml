@@ -1,0 +1,10 @@
+# Stand-in for the adopter's own gate setup, which the tooling archive does not ship: the trivial
+# gate needs nothing installed.
+name: mintswarm-gate-setup
+description: Installs what this project's gates run; nothing here.
+runs:
+  using: composite
+  steps:
+    - name: Nothing to install
+      shell: bash
+      run: echo "this project's gates need no setup"
