@@ -3,4 +3,4 @@ pipeline:
   gates:
     run:
       - name: trivial
-        command: "true"
+        command: "false"
