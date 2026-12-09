@@ -6,3 +6,10 @@ terms:
       fresh adopter repository.
     kind: "project"
     refs: ["README.md"]
+  - term: "showcase"
+    definition: >-
+      This repository's second use: showing an adopter what mintswarm's shipped workflows do on a
+      pull request.
+    kind: "project"
+    see: ["adopter check"]
+    refs: ["README.md"]
